@@ -1,9 +1,9 @@
 <!--
+    v4.9.5 - 2026-12-02 07:08 AM: [FIX] Accurate Tab Switch Detection: Fixed capture-phase window blur bug that falsely counted internal answer/Next button clicks as tab switches, added 1.5s blur & 0.4s visibility confirmation debounce, and filtered <1.5s legacy UI focus noise in Monitoring Audit.
+    v4.9.4 - 2026-12-02 06:55 AM: [FIX] Exam Start Lock Timeout & Live Traffic Optimization: Added automatic jittered retry for cloud lock/busy errors, resilient startQuiz attempt fallback, eliminated duplicate exam pings, throttled presence/teacher polling, and added Messenger WebView camera guidance.
     v4.9.3 - 2026-12-02 02:42 AM: [FIX] Registration & Entry Flow: Stopped background init load from wiping active auth forms, fixed DataService timeout & post-registration hang, normalized pasted class codes/inputs, preserved form values across role tabs, and added class code regeneration confirmation.
     v4.9.2 - 2026-12-02 01:30 AM: [FIX/FEATURE] Monitoring & Audit Overhaul: Fixed missing app.handlers.pingOnline, added reliable capture-phase copy/cut/paste + blur/tab detection, continuous 30s interval snapshotting with retryable delta sync, live question tracking, and upgraded Monitoring Audit & Class Activity dashboards.
     v4.9.1 - 2026-06-12 06:41 PM: [FIX] Teacher Student View: Fixed module rendering when viewing as student by resolving undefined studentInfo grade filter.
-    v4.9.0 - 2026-06-12 04:10 PM: [FIX] Start Quiz: Added client-side fallback when incrementAttempt API is not found or fails.
-    v4.8.9 - 2026-06-12 09:15 AM: [FEATURE] Quiz Score: Displayed student's actual score/points alongside their percentage score in the quiz results, leaderboard cards, and profile lists.
 -->
 <!DOCTYPE html>
 <html lang="en">
@@ -11,7 +11,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <title>Lumina v4.9.3</title>
+    <title>Lumina v4.9.5</title>
 
     <!-- Tailwind CSS -->
     <script src="https://cdn.tailwindcss.com"></script>
@@ -631,19 +631,21 @@
                 const isSecure = window.isSecureContext;
                 const isGas = window.location.hostname.includes('googleusercontent.com');
                 const hasMedia = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+                const ua = (navigator && navigator.userAgent) ? navigator.userAgent : '';
+                const isInAppBrowser = /FBAN|FBAV|Messenger|Instagram|Line/i.test(ua);
 
                 // Mapping specific error codes to user-friendly instructions
                 const errorName = err.name || err.toString();
 
                 if (!hasMedia) {
                     msg = "Hardware API Missing";
-                    detail = "Your browser doesn't support camera access in this context. Please use Chrome/Edge and ensure you are on a Secure (HTTPS) connection.";
+                    detail = "Your browser doesn't support camera access in this context. Please use Chrome/Safari and ensure you are on a Secure (HTTPS) connection.";
                 } else if (!isSecure) {
                     msg = "Insecure Context Detected";
                     detail = "Browsers block cameras on non-HTTPS sites. Please host this on a secure server.";
                 } else if (errorName.includes('NotAllowedError') || errorName.includes('PermissionDeniedError')) {
                     msg = "Camera Permission Denied";
-                    detail = "Access was blocked. Please click the lock or camera icon in your address bar and set Camera to 'Allow'.";
+                    detail = "Access was blocked. Please tap the lock or camera icon in your browser's address bar and set Camera to 'Allow'.";
                 } else if (errorName.includes('NotFoundError') || errorName.includes('DevicesNotFoundError')) {
                     msg = "No Camera Detected";
                     detail = "We couldn't find a camera. Please ensure it's plugged in and recognized by your system.";
@@ -652,7 +654,11 @@
                     detail = "Another app (Zoom, Teams, etc.) is likely using your camera. Please close other apps and try again.";
                 }
 
-                return { title: msg, detail: detail, original: err, isSecure, isGas };
+                if (isInAppBrowser) {
+                    detail += " You appear to be using an in-app browser (e.g., Messenger), which often blocks camera access. Tap the '...' menu at the top-right and choose 'Open in external browser' (Chrome/Safari), or tap 'Continue in Standard Mode' below.";
+                }
+
+                return { title: msg, detail: detail, original: err, isSecure, isGas, isInAppBrowser };
             }
         };
 
@@ -663,6 +669,8 @@
         */
         const MonitorService = {
             SNAPSHOT_INTERVAL_MS: 30000, // Every 30 seconds throughout the exam
+            HIDDEN_CONFIRM_MS: 400,      // Confirm real tab/app backgrounding (>= 0.4s)
+            BLUR_CONFIRM_MS: 1500,       // Confirm real window blur (>= 1.5s) to ignore UI/system flickers
 
             state: {
                 active: false,
@@ -698,7 +706,12 @@
                 lastClipboardAt: 0,
                 cameraSkipped: false,
                 _syncPromise: Promise.resolve(),
-                _pendingPasteTimer: null
+                _syncTimer: null,
+                _pendingPasteTimer: null,
+                _pendingAwayTimer: null,
+                _pendingAwayStart: 0,
+                _pendingAwayReason: null,
+                _suppressBlurUntil: 0
             },
 
             getRiskLevel() {
@@ -745,6 +758,13 @@
                 this.state.lastClipboardAt = 0;
                 this.state.cameraSkipped = !!cameraSkipped;
                 this.state._syncPromise = Promise.resolve();
+                if (this.state._syncTimer) {
+                    clearTimeout(this.state._syncTimer);
+                    this.state._syncTimer = null;
+                }
+                this.clearPendingAway();
+                // Ignore brief focus shifts while camera prompt / modal settles
+                this.state._suppressBlurUntil = Date.now() + 3000;
 
                 // Attach anti-cheating listeners immediately before async camera setup
                 this.setupListeners();
@@ -772,6 +792,7 @@
                 // Initialize Camera (Optical Heartbeat) unless student bypassed camera
                 if (!cameraSkipped) {
                     try {
+                        this.state._suppressBlurUntil = Date.now() + 15000;
                         const stream = existingStream || await CameraService.getStream();
                         await this.attachVideoStream(stream);
                         this.log('System', 'Optical Heartbeat', 'Camera stream active (30s interval capture)', false, { syncNow: false });
@@ -784,6 +805,8 @@
                     } catch (e) {
                         const err = CameraService.handleError(e);
                         this.log('Alert', 'Camera Connection Failed', err.title + ': ' + err.detail, true);
+                    } finally {
+                        this.state._suppressBlurUntil = Date.now() + 1500;
                     }
                 }
             },
@@ -883,7 +906,7 @@
                 }
 
                 if (typeof app.handlers.pingOnline === 'function') {
-                    app.handlers.pingOnline();
+                    app.handlers.pingOnline(this.SNAPSHOT_INTERVAL_MS / 3600000);
                 }
             },
 
@@ -913,6 +936,11 @@
                     clearTimeout(this.state._pendingPasteTimer);
                     this.state._pendingPasteTimer = null;
                 }
+                if (this.state._syncTimer) {
+                    clearTimeout(this.state._syncTimer);
+                    this.state._syncTimer = null;
+                }
+                this.clearPendingAway();
 
                 this.removeListeners();
 
@@ -944,9 +972,53 @@
                 return this.sync(true);
             },
 
-            handleAwayStart(reasonLabel, detailText) {
+            clearPendingAway() {
+                if (this.state._pendingAwayTimer) {
+                    clearTimeout(this.state._pendingAwayTimer);
+                    this.state._pendingAwayTimer = null;
+                }
+                this.state._pendingAwayStart = 0;
+                this.state._pendingAwayReason = null;
+            },
+
+            scheduleAwayStart(reasonLabel, detailText, delayMs) {
                 if (!this.state.active || this.state.lastHiddenTime) return;
-                this.state.lastHiddenTime = Date.now();
+                const startedAt = this.state._pendingAwayStart || Date.now();
+
+                if (this.state._pendingAwayTimer) {
+                    // Upgrade pending Window Blurred to faster Tab Hidden confirmation without double-counting
+                    if (reasonLabel === 'Tab Hidden' && this.state._pendingAwayReason === 'Window Blurred') {
+                        clearTimeout(this.state._pendingAwayTimer);
+                        this.state._pendingAwayTimer = null;
+                    } else {
+                        return;
+                    }
+                }
+
+                this.state._pendingAwayStart = startedAt;
+                this.state._pendingAwayReason = reasonLabel;
+                this.state._pendingAwayTimer = setTimeout(() => {
+                    this.state._pendingAwayTimer = null;
+                    if (!this.state.active || this.state.lastHiddenTime) {
+                        this.clearPendingAway();
+                        return;
+                    }
+                    if (reasonLabel === 'Tab Hidden' && !document.hidden) {
+                        this.clearPendingAway();
+                        return;
+                    }
+                    if (reasonLabel === 'Window Blurred' && !document.hidden && typeof document.hasFocus === 'function' && document.hasFocus()) {
+                        this.clearPendingAway();
+                        return;
+                    }
+                    this.handleAwayStart(reasonLabel, detailText, startedAt);
+                }, delayMs);
+            },
+
+            handleAwayStart(reasonLabel, detailText, startedAt = null) {
+                if (!this.state.active || this.state.lastHiddenTime) return;
+                this.clearPendingAway();
+                this.state.lastHiddenTime = startedAt || Date.now();
                 this.state.awayReason = reasonLabel;
                 this.log('State', reasonLabel, detailText, false);
                 if (typeof app.handlers.pingOnline === 'function') {
@@ -955,6 +1027,7 @@
             },
 
             handleAwayEnd() {
+                this.clearPendingAway();
                 if (!this.state.active || !this.state.lastHiddenTime) return;
                 const duration = Math.max(1, Math.round((Date.now() - this.state.lastHiddenTime) / 1000));
                 const prevReason = this.state.awayReason || 'Tab Hidden';
@@ -1007,18 +1080,21 @@
                     },
                     visibility: () => {
                         if (document.hidden) {
-                            this.handleAwayStart('Tab Hidden', 'Student switched tabs or minimized browser');
+                            this.scheduleAwayStart('Tab Hidden', 'Student switched browser tabs, minimized browser, or switched apps', this.HIDDEN_CONFIRM_MS);
                         } else {
                             this.handleAwayEnd();
                         }
                     },
-                    blur: () => {
-                        // Catches split-screen / Alt+Tab / floating AI overlay even when document.hidden stays false
+                    blur: (e) => {
+                        // CRITICAL: Only track window-level blur (not child <button>/<input> blur events)
+                        if (e && e.target && e.target !== window && e.target !== document) return;
+                        if (Date.now() < (this.state._suppressBlurUntil || 0)) return;
                         if (!document.hidden) {
-                            this.handleAwayStart('Window Blurred', 'Exam window lost focus (Alt+Tab or external app)');
+                            this.scheduleAwayStart('Window Blurred', 'Exam window unfocused >= 1.5s (Split-screen, overlay, or external app)', this.BLUR_CONFIRM_MS);
                         }
                     },
-                    focus: () => {
+                    focus: (e) => {
+                        if (e && e.target && e.target !== window && e.target !== document) return;
                         if (!document.hidden) {
                             this.handleAwayEnd();
                         }
@@ -1121,8 +1197,9 @@
 
                 document.addEventListener('selectionchange', this._handlers.selectionchange, true);
                 document.addEventListener('visibilitychange', this._handlers.visibility, true);
-                window.addEventListener('blur', this._handlers.blur, true);
-                window.addEventListener('focus', this._handlers.focus, true);
+                // Non-capture (false) on window blur/focus prevents internal <button>/<input> focus shifts from firing
+                window.addEventListener('blur', this._handlers.blur, false);
+                window.addEventListener('focus', this._handlers.focus, false);
                 document.addEventListener('copy', this._handlers.copy, true);
                 document.addEventListener('cut', this._handlers.cut, true);
                 document.addEventListener('paste', this._handlers.paste, true);
@@ -1141,8 +1218,8 @@
 
                 document.removeEventListener('selectionchange', this._handlers.selectionchange, true);
                 document.removeEventListener('visibilitychange', this._handlers.visibility, true);
-                window.removeEventListener('blur', this._handlers.blur, true);
-                window.removeEventListener('focus', this._handlers.focus, true);
+                window.removeEventListener('blur', this._handlers.blur, false);
+                window.removeEventListener('focus', this._handlers.focus, false);
                 document.removeEventListener('copy', this._handlers.copy, true);
                 document.removeEventListener('cut', this._handlers.cut, true);
                 document.removeEventListener('paste', this._handlers.paste, true);
@@ -1151,6 +1228,17 @@
                 window.removeEventListener('pagehide', this._handlers.pagehide, true);
                 window.removeEventListener('beforeunload', this._handlers.pagehide, true);
                 this._handlers = null;
+            },
+
+            getStudentMetadata() {
+                const info = (typeof app !== 'undefined' && app && app.state && app.state.studentInfo) ? app.state.studentInfo : null;
+                if (!info) return null;
+                return {
+                    name: (info.name || ((info.firstName || '') + ' ' + (info.lastName || ''))).trim(),
+                    grade: info.grade || '',
+                    section: info.section || '',
+                    gender: info.gender || ''
+                };
             },
 
             flushKeepalive() {
@@ -1162,7 +1250,8 @@
                         sessionId: this.state.sessionId,
                         attempt: this.state.attempt,
                         events: this.state.unsyncedLogs.slice(),
-                        quizProgress: this.state.quizProgress
+                        quizProgress: this.state.quizProgress,
+                        studentInfo: this.getStudentMetadata()
                     };
                     if (typeof google === 'undefined' && STANDALONE_CONFIG && STANDALONE_CONFIG.API_URL) {
                         fetch(STANDALONE_CONFIG.API_URL.trim(), {
@@ -1206,12 +1295,15 @@
 
                 if (extra.syncNow === false) return entry;
 
-                // Sync immediately for critical events, clipboard, alerts, snapshots, or every 3 buffered events
-                if (isCritical || type === 'Alert' || type === 'Clipboard' || type === 'Snapshot' || type === 'State' || type === 'System' || this.state.unsyncedLogs.length >= 3) {
+                // Sync immediately for critical events, clipboard, alerts, snapshots, system boundaries, or buffered queue >= 3
+                if (isCritical || type === 'Alert' || type === 'Clipboard' || type === 'Snapshot' || type === 'System' || this.state.unsyncedLogs.length >= 3) {
                     this.sync();
                     if ((type === 'Alert' || type === 'Clipboard' || isCritical) && typeof app.handlers.pingOnline === 'function') {
                         app.handlers.pingOnline();
                     }
+                } else if (type === 'State' || type === 'Activity') {
+                    // Debounce bursty focus/blur pairs so rapid transitions combine into one server call
+                    this.scheduleSync(800);
                 }
                 return entry;
             },
@@ -1265,7 +1357,21 @@
                 }
             },
 
+            scheduleSync(delayMs = 800) {
+                if (this.state._syncTimer) return;
+                this.state._syncTimer = setTimeout(() => {
+                    this.state._syncTimer = null;
+                    if (this.state.active || this.state.unsyncedLogs.length > 0) {
+                        this.sync();
+                    }
+                }, delayMs);
+            },
+
             sync(isFinal = false) {
+                if (this.state._syncTimer) {
+                    clearTimeout(this.state._syncTimer);
+                    this.state._syncTimer = null;
+                }
                 if (!this.state.moduleId || !app.state.userId || app.state.viewAsStudent) {
                     return Promise.resolve();
                 }
@@ -1280,7 +1386,8 @@
                         sessionId: this.state.sessionId,
                         attempt: this.state.attempt,
                         events: batch,
-                        quizProgress: { ...this.state.quizProgress }
+                        quizProgress: { ...this.state.quizProgress },
+                        studentInfo: this.getStudentMetadata()
                     };
 
                     try {
@@ -1301,6 +1408,25 @@
         * BACKEND SERVICE (Bridge between GAS and Standalone)
         */
         const BackEndService = {
+            isTransientBusyError(err, includeClientTimeout = true) {
+                const msg = ((err && (err.message || err.error)) ? (err.message || err.error) : String(err || '')).toLowerCase();
+                const isServerReject = msg.includes('lock timeout') ||
+                    msg.includes('naka-lock') ||
+                    msg.includes('hinahawakan ang lock') ||
+                    msg.includes('masyadong matagal') ||
+                    msg.includes('service invoked too many times') ||
+                    msg.includes('too many simultaneous') ||
+                    msg.includes('rate limit') ||
+                    msg.includes('server error: 429') ||
+                    msg.includes('server error: 500') ||
+                    msg.includes('server error: 502') ||
+                    msg.includes('server error: 503') ||
+                    msg.includes('server error: 504');
+                if (isServerReject) return true;
+                if (!includeClientTimeout) return false;
+                return msg.includes('connection timeout') || msg.includes('cloud timeout');
+            },
+
             async fetchWithTimeout(resource, options = {}) {
                 const { timeout = 30000 } = options;
                 const controller = new AbortController();
@@ -1316,7 +1442,7 @@
                 }
             },
 
-            async call(action, args = []) {
+            async _callOnce(action, args = []) {
                 // 1. GAS Mode
                 if (typeof google !== 'undefined' && google.script && google.script.run) {
                     return new Promise((resolve, reject) => {
@@ -1375,6 +1501,29 @@
                 } catch (err) {
                     console.error("Fetch Error:", err);
                     throw err;
+                }
+            },
+
+            async call(action, args = [], options = {}) {
+                const noRetryActions = ['pingOnlineStatus', 'logout', 'logoutStudent'];
+                const nonIdempotentActions = ['incrementAttempt'];
+                const includeClientTimeout = !nonIdempotentActions.includes(action);
+                const maxRetries = (options && typeof options.maxRetries === 'number')
+                    ? options.maxRetries
+                    : (noRetryActions.includes(action) ? 0 : 2);
+
+                for (let attempt = 0; attempt <= maxRetries; attempt++) {
+                    try {
+                        return await this._callOnce(action, args);
+                    } catch (err) {
+                        if (attempt >= maxRetries || !this.isTransientBusyError(err, includeClientTimeout)) {
+                            throw err;
+                        }
+                        const baseDelay = attempt === 0 ? 900 : 1900;
+                        const jitter = Math.floor(Math.random() * 600);
+                        console.warn(`[BackEndService] Retrying "${action}" (${attempt + 1}/${maxRetries}) after transient lock/busy error:`, err?.message || err);
+                        await new Promise(r => setTimeout(r, baseDelay + jitter));
+                    }
                 }
             },
 
@@ -1725,16 +1874,32 @@
             },
 
             async pingOnline(userId, activity, loginTime, addedHours = 0) {
+                const inc = Math.max(0, Number(addedHours) || 0);
+                this._pendingPingHours = (this._pendingPingHours || 0) + inc;
+
+                const now = Date.now();
+                // Client-side throttle (8s) so rapid focus/alert bursts coalesce study time cleanly
+                if (this._lastPingAt && (now - this._lastPingAt) < 8000) {
+                    return { throttled: true };
+                }
+
+                const sendHours = this._pendingPingHours;
+                this._pendingPingHours = 0;
+                this._lastPingAt = now;
+
                 try {
                     let actPayload = activity ? { ...activity } : {};
-                    if (MonitorService.state.active) {
+                    if (MonitorService && MonitorService.state && MonitorService.state.active) {
                         actPayload.stats = { ...MonitorService.state.stats };
                         actPayload.quizProgress = { ...MonitorService.state.quizProgress };
                         actPayload.riskLevel = MonitorService.getRiskLevel();
                     }
                     const actStr = JSON.stringify(actPayload);
-                    await BackEndService.call('pingOnlineStatus', [userId, actStr, loginTime || '', addedHours]);
-                } catch (err) { }
+                    await BackEndService.call('pingOnlineStatus', [userId, actStr, loginTime || '', sendHours]);
+                } catch (err) {
+                    // Preserve unsent study hours for next ping cycle if network dropped
+                    this._pendingPingHours = (this._pendingPingHours || 0) + sendHours;
+                }
             },
 
             async getOnlineStudents(callback) {
@@ -2153,6 +2318,10 @@
                 // Set up intervals for real-time features
                 setInterval(() => {
                     if (this.state.userId && this.state.userMode !== 'teacher') {
+                        // Avoid double-pinging while active exam monitoring already runs its 30s heartbeat
+                        if (typeof MonitorService !== 'undefined' && MonitorService.state && MonitorService.state.active) {
+                            return;
+                        }
                         const addedHours = 30 / 3600; // 30 seconds
                         DataService.pingOnline(this.state.userId, this.state.currentActivity, this.state.loginTime, addedHours);
                     } else if (this.state.userMode === 'teacher') {
@@ -3058,9 +3227,9 @@
                             });
                             // Fetch Online
                             app.handlers.refreshOnlineStudents();
-                            // Set interval to refresh
+                            // Set interval to refresh (15s keeps live view smooth without hammering backend)
                             if (app.state.onlineInterval) clearInterval(app.state.onlineInterval);
-                            app.state.onlineInterval = setInterval(app.handlers.refreshOnlineStudents, 5000);
+                            app.state.onlineInterval = setInterval(app.handlers.refreshOnlineStudents, 15000);
                         }, 100);
                     } else {
                         // STUDENT DASHBOARD HEADER
@@ -5230,6 +5399,38 @@
                             logs = [];
                         }
 
+                        // Retroactively filter <1.5s button-click / UI focus Window Blurred artifacts in legacy logs
+                        const filterLegacyBlurNoise = (rawLogs) => {
+                            const skipIndices = new Set();
+                            let suppressedCount = 0;
+                            for (let i = 0; i < rawLogs.length; i++) {
+                                const log = rawLogs[i];
+                                if (!log || log.type !== 'State' || log.msg !== 'Window Blurred') continue;
+                                for (let j = i + 1; j < rawLogs.length; j++) {
+                                    const nextLog = rawLogs[j];
+                                    if (!nextLog || nextLog.type !== 'State') continue;
+                                    if (nextLog.msg === 'Tab Focused') {
+                                        const hasShortTs = (log.ts && nextLog.ts && (nextLog.ts - log.ts) < 1500);
+                                        const isLegacy1sBlur = ((typeof nextLog.awaySec === 'number' && !isNaN(nextLog.awaySec) && nextLog.awaySec <= 1) || /\bafter\s+1s\b/i.test(nextLog.det || '')) &&
+                                            String(nextLog.det || '').includes('Window Blurred');
+                                        if (hasShortTs || isLegacy1sBlur) {
+                                            skipIndices.add(i);
+                                            skipIndices.add(j);
+                                            suppressedCount++;
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                            return {
+                                cleanLogs: rawLogs.filter((_, idx) => !skipIndices.has(idx)),
+                                suppressedCount
+                            };
+                        };
+
+                        const { cleanLogs, suppressedCount: suppressedNoiseCount } = filterLegacyBlurNoise(logs);
+                        logs = cleanLogs;
+
                         if (logs.length === 0) {
                             content.innerHTML = `
                                 <div class="text-center py-16 bg-white rounded-2xl border border-slate-200 p-6">
@@ -5248,7 +5449,8 @@
                             if (log.type === 'Alert') acc.alerts++;
                             if (log.type === 'Clipboard' || isLegacyClip) acc.clipboard++;
                             if (log.type === 'State') {
-                                if (msg === 'Tab Hidden' || msg === 'Window Blurred') acc.tabSwitches++;
+                                if (msg === 'Tab Hidden') { acc.tabSwitches++; acc.tabHiddenCount++; }
+                                else if (msg === 'Window Blurred') { acc.tabSwitches++; acc.windowBlurCount++; }
                                 if (typeof log.awaySec === 'number' && !isNaN(log.awaySec)) {
                                     acc.totalDuration += Math.max(0, Math.round(log.awaySec));
                                 } else {
@@ -5258,7 +5460,7 @@
                             }
                             if (log.type === 'Snapshot') acc.snapshots++;
                             return acc;
-                        }, { alerts: 0, tabSwitches: 0, clipboard: 0, snapshots: 0, totalDuration: 0 });
+                        }, { alerts: 0, tabSwitches: 0, tabHiddenCount: 0, windowBlurCount: 0, clipboard: 0, snapshots: 0, totalDuration: 0 });
 
                         let riskLevel = 'Safe';
                         let riskColor = 'text-green-600 bg-green-50 border-green-100';
@@ -5327,6 +5529,7 @@
                                         </div>
                                         <span class="text-xl font-black text-slate-800">${stats.tabSwitches}</span>
                                         <span class="text-[9px] font-bold text-slate-400 uppercase">Tab Switch</span>
+                                        ${stats.tabSwitches > 0 ? `<span class="text-[8px] text-slate-400 font-medium mt-0.5">${stats.tabHiddenCount} hidden &bull; ${stats.windowBlurCount} focus</span>` : ''}
                                     </div>
                                     <div class="bg-white p-3 rounded-2xl border border-slate-200 shadow-soft flex flex-col items-center justify-center text-center">
                                         <div class="w-8 h-8 rounded-full bg-blue-50 text-blue-500 flex items-center justify-center mb-1">
@@ -5372,6 +5575,7 @@
                                 ` : ''}
 
                                 <!-- Event Filter Tabs -->
+                                ${suppressedNoiseCount > 0 ? `<div class="mb-2 text-[10px] text-slate-500 flex items-center gap-1.5 px-2 py-1 bg-slate-100 rounded-lg border border-slate-200 w-fit"><i class="ph-bold ph-funnel text-brand-600"></i> Filtered ${suppressedNoiseCount} &lt;1.5s button-focus flickers</div>` : ''}
                                 <div class="flex flex-wrap items-center gap-1.5 mb-3">
                                     ${[
                                         { id: 'all', label: `All (${logs.length})` },
@@ -6676,10 +6880,12 @@
 
                 refreshOnlineStudents() {
                     const listEl = document.getElementById('online-students-list');
-                    if (!listEl) return;
+                    if (!listEl || app.state._isRefreshingOnline) return;
 
+                    app.state._isRefreshingOnline = true;
                     DataService.getOnlineStudents((res) => {
-                        if (res.success) {
+                        app.state._isRefreshingOnline = false;
+                        if (res && res.success) {
                             app.state.onlineStudents = res.students || [];
                             if (res.students && res.students.length > 0) {
                                 listEl.innerHTML = res.students.map(s => {
@@ -7587,21 +7793,60 @@
                                 app.state.data.progress[app.state.userId][modId].attempts = resolvedAttempt;
                             }
                         } catch (err) {
-                            const errMsg = err?.message || err?.error || String(err);
-                            if (errMsg.includes('incrementAttempt') && errMsg.includes('not found')) {
-                                console.warn("incrementAttempt backend API is not found. Proceeding with client-side fallback. Please redeploy your Google Apps Script Web App.");
-                                
-                                // Fallback: try to deduce attempts from existing progress, or default to 1
-                                let currentAttempts = 0;
-                                if (app.state.data.progress[app.state.userId] && app.state.data.progress[app.state.userId][modId]) {
-                                    currentAttempts = Number(app.state.data.progress[app.state.userId][modId].attempts || 0);
+                            const errMsg = (err && (err.message || err.error)) ? (err.message || err.error) : String(err || '');
+                            const lowerErr = errMsg.toLowerCase();
+                            const isHardRuleDeny = lowerErr.includes('maximum attempts') ||
+                                lowerErr.includes('retake not allowed') ||
+                                lowerErr.includes('already passed');
+                            const isMissingOrBusy = (lowerErr.includes('incrementattempt') && lowerErr.includes('not found')) ||
+                                (typeof BackEndService !== 'undefined' && typeof BackEndService.isTransientBusyError === 'function' && BackEndService.isTransientBusyError(err)) ||
+                                lowerErr.includes('timeout') ||
+                                lowerErr.includes('naka-lock');
+
+                            if (!isHardRuleDeny && isMissingOrBusy) {
+                                console.warn("incrementAttempt unavailable or temporarily busy; enforcing local attempt check and proceeding:", errMsg);
+
+                                const userProgMap = (app.state.data && app.state.data.progress && app.state.data.progress[app.state.userId])
+                                    ? app.state.data.progress[app.state.userId]
+                                    : {};
+                                const modProg = userProgMap[modId] || null;
+                                const currentAttempts = modProg ? Number(modProg.attempts || 0) : 0;
+                                const rawScore = modProg ? modProg.score : null;
+                                const currentScore = (rawScore !== null && rawScore !== undefined && rawScore !== '' && !isNaN(rawScore)) ? Number(rawScore) : null;
+
+                                if (currentAttempts >= 2) {
+                                    app.showToast('Maximum attempts (2) reached for this module.', 'error');
+                                    btn.disabled = false;
+                                    btn.innerHTML = `Start ${modType} <i class="ph-bold ph-lightning ml-2"></i>`;
+                                    return;
                                 }
+                                if (currentAttempts === 1 && currentScore !== null && currentScore >= 80) {
+                                    app.showToast(`Retake not allowed. You have already passed with a score of ${currentScore}%.`, 'error');
+                                    btn.disabled = false;
+                                    btn.innerHTML = `Start ${modType} <i class="ph-bold ph-lightning ml-2"></i>`;
+                                    return;
+                                }
+
                                 resolvedAttempt = currentAttempts + 1;
+                                if (!app.state.data.progress) app.state.data.progress = {};
                                 if (!app.state.data.progress[app.state.userId]) app.state.data.progress[app.state.userId] = {};
                                 if (!app.state.data.progress[app.state.userId][modId]) {
                                     app.state.data.progress[app.state.userId][modId] = { score: null, attempts: resolvedAttempt };
                                 } else {
                                     app.state.data.progress[app.state.userId][modId].attempts = resolvedAttempt;
+                                }
+
+                                // Quietly retry syncing attempt count ONLY when server clearly rejected before mutating (e.g. Lock timeout / rate limit)
+                                const isPreMutationReject = !lowerErr.includes('not found') &&
+                                    typeof BackEndService !== 'undefined' &&
+                                    typeof BackEndService.isTransientBusyError === 'function' &&
+                                    BackEndService.isTransientBusyError(err, false) &&
+                                    typeof BackEndService._callOnce === 'function';
+                                if (isPreMutationReject) {
+                                    const bgUid = app.state.userId;
+                                    setTimeout(() => {
+                                        BackEndService._callOnce('incrementAttempt', [bgUid, modId]).catch(() => {});
+                                    }, 4000);
                                 }
                             } else {
                                 app.showToast(errMsg || "Failed to start: Maximum attempts reached or passing score achieved.", "error");
