@@ -1,9 +1,9 @@
 <!--
+    v4.9.2 - 2026-12-02 01:30 AM: [FIX/FEATURE] Monitoring & Audit Overhaul: Fixed missing app.handlers.pingOnline, added reliable capture-phase copy/cut/paste + blur/tab detection, continuous 30s interval snapshotting with retryable delta sync, live question tracking, and upgraded Monitoring Audit & Class Activity dashboards.
     v4.9.1 - 2026-06-12 06:41 PM: [FIX] Teacher Student View: Fixed module rendering when viewing as student by resolving undefined studentInfo grade filter.
     v4.9.0 - 2026-06-12 04:10 PM: [FIX] Start Quiz: Added client-side fallback when incrementAttempt API is not found or fails.
     v4.8.9 - 2026-06-12 09:15 AM: [FEATURE] Quiz Score: Displayed student's actual score/points alongside their percentage score in the quiz results, leaderboard cards, and profile lists.
     v4.8.8 - 2026-06-12 07:25 AM: [FIX] Student View: Fixed moduleView by defining score, attempts, and canRetake, handled empty quizzes dynamically, and updated module completion logic.
-    v4.8.7 - 2026-06-10 10:40 PM: [FIX] Monitoring: Reduced heartbeat snapshots count to 2 on frontend to prevent payload exceeding Sheets cell limit.
 -->
 <!DOCTYPE html>
 <html lang="en">
@@ -11,7 +11,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <title>Lumina v4.9.1</title>
+    <title>Lumina v4.9.2</title>
 
     <!-- Tailwind CSS -->
     <script src="https://cdn.tailwindcss.com"></script>
@@ -658,16 +658,23 @@
 
         /**
         * MONITORING SERVICE
-        * Handles activity audit logging and uses CameraService for heartbeat snapshotting
+        * Handles continuous interval proctoring, clipboard/tab/focus auditing,
+        * reliable webcam snapshotting, and serialized delta cloud synchronization.
         */
         const MonitorService = {
+            SNAPSHOT_INTERVAL_MS: 30000, // Every 30 seconds throughout the exam
+
             state: {
                 active: false,
                 moduleId: null,
+                sessionId: null,
+                attempt: 1,
+                seq: 0,
                 video: null,
                 interval: null,
                 logs: [],
-                snapshotQuality: 0.3,
+                unsyncedLogs: [],
+                snapshotQuality: 0.42,
                 stats: {
                     alerts: 0,
                     tabSwitches: 0,
@@ -675,13 +682,41 @@
                     snapshots: 0,
                     totalTimeAway: 0
                 },
-                lastHiddenTime: null
+                quizProgress: {
+                    currentQ: 1,
+                    totalQ: 0,
+                    answered: 0,
+                    timeLeftSec: 0
+                },
+                lastHiddenTime: null,
+                awayReason: null,
+                lastSnapshotAt: 0,
+                lastInteractionAt: 0,
+                questionsAnsweredInInterval: 0,
+                lastSelection: '',
+                lastClipboardSig: '',
+                lastClipboardAt: 0,
+                cameraSkipped: false,
+                _syncPromise: Promise.resolve(),
+                _pendingPasteTimer: null
             },
 
-            async start(modId, baselinePhoto = null, existingStream = null) {
-                if (this.state.active) return;
+            getRiskLevel() {
+                const s = this.state.stats;
+                if (s.alerts >= 1 || s.clipboard >= 2 || s.tabSwitches >= 3 || s.totalTimeAway > 60) return 'High Risk';
+                if (s.tabSwitches >= 1 || s.clipboard >= 1 || s.totalTimeAway >= 15) return 'Suspicious';
+                return 'Safe';
+            },
 
-                // RESET STATS FOR NEW SESSION
+            async start(modId, baselinePhoto = null, existingStream = null, attemptNum = 1, cameraSkipped = false) {
+                if (this.state.active) {
+                    if (this.state.moduleId === modId) return;
+                    await this.stop({ skipFinalSnapshot: true });
+                }
+
+                this.state.sessionId = 'sess_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
+                this.state.attempt = Number(attemptNum || app.state.activeAttempt || 1);
+                this.state.seq = 0;
                 this.state.stats = {
                     alerts: 0,
                     tabSwitches: 0,
@@ -689,202 +724,576 @@
                     snapshots: 0,
                     totalTimeAway: 0
                 };
-
-                this.state.currentModId = modId;
+                this.state.quizProgress = {
+                    currentQ: 1,
+                    totalQ: 0,
+                    answered: 0,
+                    timeLeftSec: 0
+                };
                 this.state.active = true;
                 this.state.moduleId = modId;
+                this.state.currentModId = modId;
                 this.state.logs = [];
-                this.log('System', 'Monitoring Started', 'Quiz Session Initiated');
+                this.state.unsyncedLogs = [];
+                this.state.lastHiddenTime = null;
+                this.state.awayReason = null;
+                this.state.lastSnapshotAt = 0;
+                this.state.lastInteractionAt = Date.now();
+                this.state.questionsAnsweredInInterval = 0;
+                this.state.lastSelection = '';
+                this.state.lastClipboardSig = '';
+                this.state.lastClipboardAt = 0;
+                this.state.cameraSkipped = !!cameraSkipped;
+                this.state._syncPromise = Promise.resolve();
+
+                // Attach anti-cheating listeners immediately before async camera setup
+                this.setupListeners();
+
+                this.log('System', 'Monitoring Started', `Exam session initiated (Attempt #${this.state.attempt})`, false, { syncNow: false });
 
                 if (baselinePhoto) {
-                    this.log('Snapshot', 'Identity Confirmed', `<br><img src="${baselinePhoto}" class="mt-2 rounded border-2 border-brand-500 w-full max-w-[200px]">`);
+                    this.log('Snapshot', 'Identity Confirmed', 'Baseline identity snapshot verified before exam', false, { img: baselinePhoto, syncNow: false });
+                } else if (cameraSkipped) {
+                    this.log('Alert', 'Camera Verification Bypassed', 'Student proceeded without camera verification', true, { syncNow: false });
                 }
 
-                // Initialize Camera (Heartbeat) - Always get from CameraService
-                try {
-                    const stream = existingStream || await CameraService.getStream();
+                // Start continuous 30-second interval monitor (camera + activity progress + live ping)
+                if (this.state.interval) clearInterval(this.state.interval);
+                this.state.interval = setInterval(() => {
+                    this.runIntervalCheck();
+                }, this.SNAPSHOT_INTERVAL_MS);
 
-                    this.state.video = document.createElement('video');
-                    this.state.video.srcObject = stream;
-                    this.state.video.autoplay = true;
-                    this.state.video.playsInline = true;
-
-                    // Explicitly call play and handle potential blocks
-                    await this.state.video.play().catch(e => console.warn("[Monitor] Play failed:", e));
-
-                    this.log('System', 'Optical Heartbeat', 'Camera Stream Active');
-
-                    // 1s delay allows camera hardware to expose/focus correctly (from MonitoringLumina.html)
-                    setTimeout(() => this.takeSnapshot(), 1000);
-                    this.state.interval = setInterval(() => {
-                        this.takeSnapshot();
-                        // Heartbeat to Class Activity (isLive status)
-                        if (typeof app.handlers.pingOnline === 'function') {
-                            app.handlers.pingOnline();
-                        }
-                    }, 60000);
-                } catch (e) {
-                    const err = CameraService.handleError(e);
-                    this.log('Alert', 'Camera Connection Failed', err.title);
+                // Sync initial start + baseline immediately so teacher dashboard shows student right away
+                this.sync();
+                if (typeof app.handlers.pingOnline === 'function') {
+                    app.handlers.pingOnline();
                 }
 
-                // Listen for sensitive events
-                this.setupListeners();
+                // Initialize Camera (Optical Heartbeat) unless student bypassed camera
+                if (!cameraSkipped) {
+                    try {
+                        const stream = existingStream || await CameraService.getStream();
+                        await this.attachVideoStream(stream);
+                        this.log('System', 'Optical Heartbeat', 'Camera stream active (30s interval capture)', false, { syncNow: false });
+
+                        setTimeout(() => {
+                            if (this.state.active) {
+                                this.takeSnapshot('Exam Started', this.buildActivitySummary());
+                            }
+                        }, 1000);
+                    } catch (e) {
+                        const err = CameraService.handleError(e);
+                        this.log('Alert', 'Camera Connection Failed', err.title + ': ' + err.detail, true);
+                    }
+                }
             },
 
-            stop() {
-                if (!this.state.active) return Promise.resolve();
-                this.state.active = false;
+            async attachVideoStream(stream) {
+                if (!stream) throw new Error('No camera stream available');
+                let video = document.getElementById('lumina-monitor-video');
+                if (!video) {
+                    video = document.createElement('video');
+                    video.id = 'lumina-monitor-video';
+                    video.style.cssText = 'position:fixed;width:1px;height:1px;opacity:0.01;pointer-events:none;bottom:0;right:0;z-index:-1;';
+                    document.body.appendChild(video);
+                }
+                video.muted = true;
+                video.autoplay = true;
+                video.playsInline = true;
+                video.setAttribute('playsinline', '');
+                video.srcObject = stream;
+                this.state.video = video;
 
-                if (this.state.interval) clearInterval(this.state.interval);
+                await this.waitForVideoReady(video, 4000);
+                return video;
+            },
+
+            waitForVideoReady(video, timeoutMs = 4000) {
+                return new Promise((resolve) => {
+                    if (!video) { resolve(false); return; }
+                    if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+                        video.play().catch(() => {});
+                        resolve(true);
+                        return;
+                    }
+                    let settled = false;
+                    const finish = (ok) => {
+                        if (settled) return;
+                        settled = true;
+                        clearTimeout(timer);
+                        video.removeEventListener('loadeddata', onReady);
+                        video.removeEventListener('canplay', onReady);
+                        resolve(ok);
+                    };
+                    const onReady = () => {
+                        if (video.videoWidth > 0 && video.videoHeight > 0) {
+                            finish(true);
+                        }
+                    };
+                    const timer = setTimeout(() => {
+                        finish(video.readyState >= 2 && video.videoWidth > 0);
+                    }, timeoutMs);
+                    video.addEventListener('loadeddata', onReady);
+                    video.addEventListener('canplay', onReady);
+                    video.play().catch(e => console.warn('[Monitor] Play failed:', e));
+                });
+            },
+
+            updateQuizProgress(currentQ, totalQ, answered, timeLeftSec, isAnswerEvent = false) {
+                if (!this.state.active) return;
+                this.state.quizProgress = {
+                    currentQ: currentQ,
+                    totalQ: totalQ,
+                    answered: answered,
+                    timeLeftSec: timeLeftSec
+                };
+                this.state.lastInteractionAt = Date.now();
+                if (isAnswerEvent) {
+                    this.state.questionsAnsweredInInterval++;
+                }
+            },
+
+            buildActivitySummary() {
+                const qp = this.state.quizProgress || {};
+                const qText = qp.totalQ ? `Q ${qp.currentQ}/${qp.totalQ} • Answered: ${qp.answered}/${qp.totalQ}` : 'Exam in progress';
+                const idleSec = Math.round((Date.now() - (this.state.lastInteractionAt || Date.now())) / 1000);
+                let status = 'Reading / Reviewing';
+                if (this.state.lastHiddenTime) {
+                    status = 'Away from exam window';
+                } else if (this.state.questionsAnsweredInInterval > 0) {
+                    status = `Active (${this.state.questionsAnsweredInInterval} answer(s) in interval)`;
+                } else if (idleSec >= 60) {
+                    status = `Idle (${idleSec}s without input)`;
+                }
+                return `${qText} • ${status}`;
+            },
+
+            async runIntervalCheck() {
+                if (!this.state.active) return;
+                const summary = this.buildActivitySummary();
+                this.state.questionsAnsweredInInterval = 0;
+
+                if (!this.state.cameraSkipped) {
+                    const captured = await this.takeSnapshot('Interval Monitoring', summary, false, true);
+                    if (!captured) {
+                        this.log('Activity', 'Interval Activity Check', summary, false);
+                    }
+                } else {
+                    this.log('Activity', 'Interval Activity Check', summary, false);
+                }
+
+                if (typeof app.handlers.pingOnline === 'function') {
+                    app.handlers.pingOnline();
+                }
+            },
+
+            abortIfActive() {
+                if (this.state.active) {
+                    return this.stop({ skipFinalSnapshot: true, reason: 'Session Cancelled' });
+                }
+                return Promise.resolve();
+            },
+
+            async stop(options = {}) {
+                if (!this.state.active) return Promise.resolve();
+
+                // Capture final submission snapshot while stream is still live
+                if (!options.skipFinalSnapshot && !this.state.cameraSkipped) {
+                    try {
+                        await this.takeSnapshot('Final Submission Snapshot', this.buildActivitySummary(), false, true);
+                    } catch (e) {}
+                }
+
+                this.state.active = false;
+                if (this.state.interval) {
+                    clearInterval(this.state.interval);
+                    this.state.interval = null;
+                }
+                if (this.state._pendingPasteTimer) {
+                    clearTimeout(this.state._pendingPasteTimer);
+                    this.state._pendingPasteTimer = null;
+                }
 
                 this.removeListeners();
-                this.state.logs.push({
-                    t: new Date().toLocaleTimeString(),
-                    type: 'System',
-                    msg: 'Monitoring Stopped',
-                    det: 'Quiz Session Ended',
-                    crit: false
-                });
 
-                // Final sync returns a promise so callers can wait for data saving
-                return this.sync();
+                // Close any open away interval if student submitted right after returning
+                if (this.state.lastHiddenTime) {
+                    const duration = Math.max(0, Math.round((Date.now() - this.state.lastHiddenTime) / 1000));
+                    this.state.stats.totalTimeAway += duration;
+                    this.state.lastHiddenTime = null;
+                }
+
+                const qp = this.state.quizProgress || {};
+                const endDetail = options.reason
+                    ? options.reason
+                    : `Exam finished (${qp.answered || 0}/${qp.totalQ || 0} answered)`;
+
+                this.log('System', 'Monitoring Stopped', endDetail, false, { syncNow: false });
+
+                // Cleanup hidden video element & release hardware
+                if (this.state.video) {
+                    try {
+                        this.state.video.srcObject = null;
+                        this.state.video.remove();
+                    } catch (e) {}
+                    this.state.video = null;
+                }
+                CameraService.stopStream();
+
+                // Flush all remaining unsynced logs cleanly
+                return this.sync(true);
+            },
+
+            handleAwayStart(reasonLabel, detailText) {
+                if (!this.state.active || this.state.lastHiddenTime) return;
+                this.state.lastHiddenTime = Date.now();
+                this.state.awayReason = reasonLabel;
+                this.log('State', reasonLabel, detailText, false);
+                if (typeof app.handlers.pingOnline === 'function') {
+                    app.handlers.pingOnline();
+                }
+            },
+
+            handleAwayEnd() {
+                if (!this.state.active || !this.state.lastHiddenTime) return;
+                const duration = Math.max(1, Math.round((Date.now() - this.state.lastHiddenTime) / 1000));
+                const prevReason = this.state.awayReason || 'Tab Hidden';
+                this.state.stats.totalTimeAway += duration;
+                this.state.lastHiddenTime = null;
+                this.state.awayReason = null;
+                this.log('State', 'Tab Focused', `Student returned after ${duration}s (${prevReason})`, false, { awaySec: duration });
+                if (duration >= 3 && !this.state.cameraSkipped) {
+                    this.takeSnapshot('Returned Focus Snapshot', `Returned after ${duration}s away (${prevReason})`);
+                }
+            },
+
+            recordClipboardEvent(kind, rawText, sourceLabel = '') {
+                if (!this.state.active) return;
+                const clean = (rawText || '').replace(/\s+/g, ' ').trim();
+                const preview = clean.length > 300 ? clean.substring(0, 300) + '...' : clean;
+                const now = Date.now();
+                const sig = kind + ':' + preview.slice(0, 40);
+                // Deduplicate duplicate DOM copy/paste + keydown capture within 400ms
+                if (this.state.lastClipboardSig === sig && (now - this.state.lastClipboardAt) < 400) {
+                    return;
+                }
+                this.state.lastClipboardSig = sig;
+                this.state.lastClipboardAt = now;
+
+                const actionLabel = kind === 'paste'
+                    ? 'CRITICAL: Paste Attempted'
+                    : (kind === 'cut' ? 'CRITICAL: Cut Attempted' : 'CRITICAL: Copy Attempted');
+                const verb = kind === 'paste' ? 'Pasted' : (kind === 'cut' ? 'Cut' : 'Copied');
+                const detail = preview
+                    ? `${verb} text: "${preview}"`
+                    : `${verb} shortcut triggered${sourceLabel ? ' (' + sourceLabel + ')' : ' (no readable text)'}`;
+
+                this.log('Clipboard', actionLabel, detail, true);
+                if (typeof app.showToast === 'function') {
+                    app.showToast(`Security Alert: ${verb} activity is logged and reported to your teacher.`, 'error');
+                }
             },
 
             setupListeners() {
-                // Reset keystroke buffer
+                this.removeListeners();
                 this.state.keystrokes = '';
 
                 this._handlers = {
+                    selectionchange: () => {
+                        try {
+                            const sel = (window.getSelection ? window.getSelection().toString() : '').trim();
+                            if (sel) this.state.lastSelection = sel;
+                        } catch (e) {}
+                    },
                     visibility: () => {
                         if (document.hidden) {
-                            this.state.lastHiddenTime = Date.now();
-                            this.log('State', 'Tab Hidden', 'Student left the page');
-                            // Log any pending keystrokes
-                            if (this.state.keystrokes.length > 0) {
-                                this.log('Keystroke', 'Typed Phrase', `"${this.state.keystrokes}"`);
-                                this.state.keystrokes = '';
-                            }
+                            this.handleAwayStart('Tab Hidden', 'Student switched tabs or minimized browser');
                         } else {
-                            let duration = 0;
-                            if (this.state.lastHiddenTime) {
-                                duration = Math.round((Date.now() - this.state.lastHiddenTime) / 1000);
-                                this.state.stats.totalTimeAway += duration;
-                                this.state.lastHiddenTime = null;
-                            }
-                            this.log('State', 'Tab Focused', `Student returned after ${duration}s`);
+                            this.handleAwayEnd();
                         }
                     },
-                    copy: () => {
-                        const text = window.getSelection().toString();
-                        const preview = text.length > 50 ? text.substring(0, 50) + '...' : text;
-                        this.log('Alert', 'CRITICAL: Copy Attempted', preview ? `Content: "${preview}"` : 'To Clipboard', true);
+                    blur: () => {
+                        // Catches split-screen / Alt+Tab / floating AI overlay even when document.hidden stays false
+                        if (!document.hidden) {
+                            this.handleAwayStart('Window Blurred', 'Exam window lost focus (Alt+Tab or external app)');
+                        }
+                    },
+                    focus: () => {
+                        if (!document.hidden) {
+                            this.handleAwayEnd();
+                        }
+                    },
+                    copy: (e) => {
+                        let text = '';
+                        try { text = (window.getSelection ? window.getSelection().toString() : '').trim(); } catch (err) {}
+                        if (!text && this.state.lastSelection) text = this.state.lastSelection;
+                        if (!text && e && e.clipboardData) {
+                            try { text = (e.clipboardData.getData('text/plain') || e.clipboardData.getData('text') || '').trim(); } catch (err) {}
+                        }
+                        this.recordClipboardEvent('copy', text, 'DOM copy event');
+                    },
+                    cut: (e) => {
+                        let text = '';
+                        try { text = (window.getSelection ? window.getSelection().toString() : '').trim(); } catch (err) {}
+                        if (!text && this.state.lastSelection) text = this.state.lastSelection;
+                        this.recordClipboardEvent('cut', text, 'DOM cut event');
                     },
                     paste: (e) => {
-                        let content = (e.clipboardData || window.clipboardData).getData('text');
-                        let preview = content.length > 50 ? content.substring(0, 50) + '...' : content;
-                        this.log('Alert', 'CRITICAL: Paste Attempted', `Content: "${preview}"`, true);
+                        if (this.state._pendingPasteTimer) {
+                            clearTimeout(this.state._pendingPasteTimer);
+                            this.state._pendingPasteTimer = null;
+                        }
+                        let content = '';
+                        try {
+                            const cd = (e && e.clipboardData) || window.clipboardData;
+                            if (cd) content = cd.getData('text/plain') || cd.getData('text') || '';
+                        } catch (err) {}
+                        this.recordClipboardEvent('paste', content, 'DOM paste event');
+                    },
+                    contextmenu: (e) => {
+                        if (!this.state.active) return;
+                        e.preventDefault();
+                        const sel = (window.getSelection ? window.getSelection().toString() : '').trim();
+                        this.log('Alert', 'Right-Click Blocked', sel ? `Selected text: "${sel.slice(0, 120)}"` : 'Context menu opened during exam', false);
                     },
                     keydown: (e) => {
-                        // Only capture printable characters and space
-                        if (e.key.length === 1) {
+                        if (!this.state.active) return;
+                        this.state.lastInteractionAt = Date.now();
+                        const mod = e.ctrlKey || e.metaKey;
+                        const k = (e.key || '').toLowerCase();
+
+                        if (mod && (k === 'c' || k === 'x')) {
+                            const sel = (window.getSelection ? window.getSelection().toString() : '').trim() || this.state.lastSelection;
+                            setTimeout(() => {
+                                // Only log here if native copy/cut event didn't already fire
+                                const now = Date.now();
+                                if (now - this.state.lastClipboardAt > 250) {
+                                    this.recordClipboardEvent(k === 'x' ? 'cut' : 'copy', sel, 'Keyboard shortcut');
+                                }
+                            }, 80);
+                            return;
+                        }
+
+                        if (mod && k === 'v') {
+                            if (this.state._pendingPasteTimer) clearTimeout(this.state._pendingPasteTimer);
+                            const pasteStart = Date.now();
+                            this.state._pendingPasteTimer = setTimeout(async () => {
+                                this.state._pendingPasteTimer = null;
+                                if (!this.state.active) return;
+                                // If DOM paste event already fired, skip duplicate
+                                if (this.state.lastClipboardAt >= pasteStart) return;
+                                let clipText = '';
+                                try {
+                                    if (navigator.clipboard && navigator.clipboard.readText) {
+                                        clipText = await navigator.clipboard.readText();
+                                    }
+                                } catch (err) {}
+                                this.recordClipboardEvent('paste', clipText, 'Keyboard Ctrl+V');
+                            }, 150);
+                            return;
+                        }
+
+                        if (e.key === 'PrintScreen') {
+                            this.log('Alert', 'CRITICAL: Screenshot Key Pressed', 'PrintScreen key detected during exam', true);
+                            return;
+                        }
+
+                        if (e.key === 'F12' || (mod && e.shiftKey && ['i', 'j', 'c'].includes(k))) {
+                            e.preventDefault();
+                            this.log('Alert', 'CRITICAL: DevTools Shortcut Blocked', `Key combination: ${e.key}`, true);
+                            return;
+                        }
+
+                        if (e.key && e.key.length === 1 && !mod && !e.altKey) {
                             this.state.keystrokes += e.key;
                             if (this.state.keystrokes.length > 60) {
-                                this.log('Keystroke', 'Typed Phrase', `"${this.state.keystrokes}"`);
+                                this.log('Keystroke', 'Typed Phrase', `"${this.state.keystrokes}"`, false, { syncNow: false });
                                 this.state.keystrokes = '';
                             }
                         }
+                    },
+                    pagehide: () => {
+                        if (!this.state.active) return;
+                        this.log('Alert', 'CRITICAL: Page Closed / Reloaded Mid-Exam', 'Student closed or refreshed browser tab during active exam', true, { syncNow: false });
+                        this.flushKeepalive();
                     }
                 };
 
-                document.addEventListener('visibilitychange', this._handlers.visibility);
-                document.addEventListener('copy', this._handlers.copy);
-                document.addEventListener('paste', this._handlers.paste);
-                document.addEventListener('keydown', this._handlers.keydown);
+                document.addEventListener('selectionchange', this._handlers.selectionchange, true);
+                document.addEventListener('visibilitychange', this._handlers.visibility, true);
+                window.addEventListener('blur', this._handlers.blur, true);
+                window.addEventListener('focus', this._handlers.focus, true);
+                document.addEventListener('copy', this._handlers.copy, true);
+                document.addEventListener('cut', this._handlers.cut, true);
+                document.addEventListener('paste', this._handlers.paste, true);
+                document.addEventListener('contextmenu', this._handlers.contextmenu, true);
+                document.addEventListener('keydown', this._handlers.keydown, true);
+                window.addEventListener('pagehide', this._handlers.pagehide, true);
+                window.addEventListener('beforeunload', this._handlers.pagehide, true);
             },
 
             removeListeners() {
                 if (!this._handlers) return;
                 if (this.state.keystrokes && this.state.keystrokes.length > 0) {
-                    this.log('Keystroke', 'Typed Phrase', `"${this.state.keystrokes}"`);
+                    this.log('Keystroke', 'Typed Phrase', `"${this.state.keystrokes}"`, false, { syncNow: false });
                     this.state.keystrokes = '';
                 }
 
-                document.removeEventListener('visibilitychange', this._handlers.visibility);
-                document.removeEventListener('copy', this._handlers.copy);
-                document.removeEventListener('paste', this._handlers.paste);
-                document.removeEventListener('keydown', this._handlers.keydown);
+                document.removeEventListener('selectionchange', this._handlers.selectionchange, true);
+                document.removeEventListener('visibilitychange', this._handlers.visibility, true);
+                window.removeEventListener('blur', this._handlers.blur, true);
+                window.removeEventListener('focus', this._handlers.focus, true);
+                document.removeEventListener('copy', this._handlers.copy, true);
+                document.removeEventListener('cut', this._handlers.cut, true);
+                document.removeEventListener('paste', this._handlers.paste, true);
+                document.removeEventListener('contextmenu', this._handlers.contextmenu, true);
+                document.removeEventListener('keydown', this._handlers.keydown, true);
+                window.removeEventListener('pagehide', this._handlers.pagehide, true);
+                window.removeEventListener('beforeunload', this._handlers.pagehide, true);
+                this._handlers = null;
             },
 
-            log(type, message, detail = '', isCritical = false) {
-                // Rolling Buffer for Snapshots: Keep baseline + last 2 heartbeat snapshots to save space
-                if (type === 'Snapshot') {
-                    const heartbeats = this.state.logs.filter(l => l.type === 'Snapshot' && l.msg !== 'Identity Confirmed');
-                    if (heartbeats.length >= 2) {
-                        const firstHeartbeatIdx = this.state.logs.findIndex(l => l.type === 'Snapshot' && l.msg !== 'Identity Confirmed');
-                        if (firstHeartbeatIdx !== -1) this.state.logs.splice(firstHeartbeatIdx, 1);
+            flushKeepalive() {
+                try {
+                    if (!this.state.moduleId || !app.state.userId || app.state.viewAsStudent) return;
+                    if (this.state.unsyncedLogs.length === 0) return;
+                    const payloadObj = {
+                        mode: 'append',
+                        sessionId: this.state.sessionId,
+                        attempt: this.state.attempt,
+                        events: this.state.unsyncedLogs.slice(),
+                        quizProgress: this.state.quizProgress
+                    };
+                    if (typeof google === 'undefined' && STANDALONE_CONFIG && STANDALONE_CONFIG.API_URL) {
+                        fetch(STANDALONE_CONFIG.API_URL.trim(), {
+                            method: 'POST',
+                            keepalive: true,
+                            body: JSON.stringify({
+                                action: 'saveMonitoringData',
+                                args: [app.state.userId, this.state.moduleId, JSON.stringify(payloadObj)]
+                            }),
+                            headers: { 'Content-Type': 'text/plain;charset=utf-8' }
+                        }).catch(() => {});
                     }
-                }
+                } catch (e) {}
+            },
 
+            log(type, message, detail = '', isCritical = false, extra = {}) {
+                this.state.seq++;
                 const entry = {
+                    id: `${this.state.sessionId}_${this.state.seq}`,
                     t: new Date().toLocaleTimeString(),
+                    ts: Date.now(),
+                    attempt: this.state.attempt,
                     type,
                     msg: message,
                     det: detail,
-                    crit: isCritical
+                    crit: !!isCritical
                 };
-                this.state.logs.push(entry);
+                if (extra.img) entry.img = extra.img;
+                if (typeof extra.awaySec === 'number') entry.awaySec = extra.awaySec;
 
-                // Increment stats
+                this.state.logs.push(entry);
+                this.state.unsyncedLogs.push(entry);
+
+                // Update stats cleanly (single source of truth)
                 if (type === 'Alert') this.state.stats.alerts++;
-                if (isCritical) this.state.stats.alerts += 3; // Criticals count more towards risk
-                
-                if (type === 'State') this.state.stats.tabSwitches++;
+                if (type === 'State' && (message === 'Tab Hidden' || message === 'Window Blurred')) this.state.stats.tabSwitches++;
                 if (type === 'Clipboard') this.state.stats.clipboard++;
                 if (type === 'Snapshot') this.state.stats.snapshots++;
 
                 console.log(`[Monitor] ${type}: ${message} ${detail}`);
 
-                // Sync every 3 events or immediately for serious ones (Alerts, System)
-                if (this.state.logs.length % 3 === 0 || type === 'Alert' || type === 'System' || isCritical) {
+                if (extra.syncNow === false) return entry;
+
+                // Sync immediately for critical events, clipboard, alerts, snapshots, or every 3 buffered events
+                if (isCritical || type === 'Alert' || type === 'Clipboard' || type === 'Snapshot' || type === 'State' || type === 'System' || this.state.unsyncedLogs.length >= 3) {
                     this.sync();
-                    // Task: Real-time notification trigger. Ensure ping follows sync for immediate teacher dashboard update.
-                    if (type === 'Alert' || isCritical) app.handlers.pingOnline();
+                    if ((type === 'Alert' || type === 'Clipboard' || isCritical) && typeof app.handlers.pingOnline === 'function') {
+                        app.handlers.pingOnline();
+                    }
+                }
+                return entry;
+            },
+
+            async takeSnapshot(label = 'Interval Monitoring', detail = '', isCritical = false, force = false) {
+                if (!this.state.active || this.state.cameraSkipped) return false;
+                const now = Date.now();
+                if (!force && (now - this.state.lastSnapshotAt) < 5000) {
+                    return false;
+                }
+
+                try {
+                    // Ensure stream & video element are alive; re-acquire once if interrupted
+                    let stream = this.state.video && this.state.video.srcObject;
+                    const tracksLive = stream && stream.getVideoTracks().some(t => t.readyState === 'live');
+                    if (!tracksLive) {
+                        stream = await CameraService.getStream(true);
+                        await this.attachVideoStream(stream);
+                    }
+
+                    const video = this.state.video;
+                    if (!video) return false;
+
+                    if (video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+                        const ready = await this.waitForVideoReady(video, 1500);
+                        if (!ready || video.videoWidth === 0 || video.videoHeight === 0) {
+                            console.warn('[Monitor] Video frame not ready for snapshot');
+                            return false;
+                        }
+                    }
+
+                    const targetW = 240;
+                    const targetH = Math.round((video.videoHeight / video.videoWidth) * targetW) || 180;
+                    const canvas = document.createElement('canvas');
+                    canvas.width = targetW;
+                    canvas.height = targetH;
+
+                    const ctx = canvas.getContext('2d');
+                    ctx.drawImage(video, 0, 0, targetW, targetH);
+                    const dataUrl = canvas.toDataURL('image/jpeg', this.state.snapshotQuality);
+
+                    this.state.lastSnapshotAt = Date.now();
+                    this.log('Snapshot', label, detail || this.buildActivitySummary(), isCritical, { img: dataUrl });
+                    return true;
+                } catch (err) {
+                    console.warn('[Monitor] Snapshot capture failed:', err);
+                    if (force) {
+                        this.log('Alert', 'Camera Stream Interrupted', (err && err.message) ? err.message : 'Unable to capture camera frame during interval', true);
+                    }
+                    return false;
                 }
             },
 
-            takeSnapshot() {
-                if (!this.state.active || !this.state.video) return;
-
-                const canvas = document.createElement('canvas');
-                canvas.width = 240;
-                canvas.height = (this.state.video.videoHeight / this.state.video.videoWidth) * 240 || 180;
-
-                if (canvas.width === 0) return;
-
-                // Ensure video is ready to be drawn (HAVE_CURRENT_DATA or better)
-                if (this.state.video.readyState < 2) {
-                    console.log("[Monitor] Video not ready for snapshot");
-                    return;
+            sync(isFinal = false) {
+                if (!this.state.moduleId || !app.state.userId || app.state.viewAsStudent) {
+                    return Promise.resolve();
                 }
 
-                const ctx = canvas.getContext('2d');
-                ctx.drawImage(this.state.video, 0, 0, canvas.width, canvas.height);
-                const dataUrl = canvas.toDataURL('image/jpeg', this.state.snapshotQuality);
+                const runSync = async () => {
+                    if (this.state.unsyncedLogs.length === 0 && !isFinal) return;
+                    const batch = this.state.unsyncedLogs.splice(0, this.state.unsyncedLogs.length);
+                    if (batch.length === 0 && !isFinal) return;
 
-                this.log('Snapshot', 'Heartbeat Captured', `<br><img src="${dataUrl}" class="mt-2 rounded border border-slate-200 w-full max-w-[150px]">`);
-            },
+                    const payloadObj = {
+                        mode: 'append',
+                        sessionId: this.state.sessionId,
+                        attempt: this.state.attempt,
+                        events: batch,
+                        quizProgress: { ...this.state.quizProgress }
+                    };
 
-            sync() {
-                if (!this.state.moduleId || !app.state.userId) return Promise.resolve();
+                    try {
+                        await BackEndService.call('saveMonitoringData', [app.state.userId, this.state.moduleId, JSON.stringify(payloadObj)]);
+                    } catch (err) {
+                        console.error('Monitor Sync Error (re-queuing batch):', err);
+                        // Re-prepend failed batch so zero events or snapshots are lost
+                        this.state.unsyncedLogs = batch.concat(this.state.unsyncedLogs);
+                    }
+                };
 
-                // Skip sync if in Student View (Teachers shouldn't save monitoring logs)
-                if (app.state.viewAsStudent) return Promise.resolve();
-
-                const logsJson = JSON.stringify(this.state.logs);
-
-                return BackEndService.call('saveMonitoringData', [app.state.userId, this.state.moduleId, logsJson])
-                    .catch(err => console.error("Monitor Sync Error:", err));
+                this._syncPromise = (this._syncPromise || Promise.resolve()).then(runSync, runSync);
+                return this._syncPromise;
             }
         };
 
@@ -1294,7 +1703,9 @@
                 try {
                     let actPayload = activity ? { ...activity } : {};
                     if (MonitorService.state.active) {
-                        actPayload.stats = MonitorService.state.stats;
+                        actPayload.stats = { ...MonitorService.state.stats };
+                        actPayload.quizProgress = { ...MonitorService.state.quizProgress };
+                        actPayload.riskLevel = MonitorService.getRiskLevel();
                     }
                     const actStr = JSON.stringify(actPayload);
                     await BackEndService.call('pingOnlineStatus', [userId, actStr, loginTime || '', addedHours]);
@@ -3951,6 +4362,7 @@
                                 hasMon: entry.hasMon || false, // From backend getData
                                 isHighRisk: entry.isHighRisk || false,
                                 alertCount: entry.alertCount || 0,
+                                monStats: entry.monStats || null,
                                 group: entry.group || ''
                             });
                         }
@@ -3990,18 +4402,23 @@
                                                 </tr>
                                             </thead>
                                             <tbody class="divide-y divide-slate-50">
-                                                ${rows.map((r, i) => `
+                                                ${rows.map((r, i) => {
+                                                    const ms = r.monStats || {};
+                                                    const monSummaryHint = r.hasMon && (ms.tabSwitches || ms.clipboard || ms.alerts)
+                                                        ? `<div class="text-[9px] text-slate-400 mt-0.5 font-mono">T:${ms.tabSwitches || 0} C:${ms.clipboard || 0} A:${ms.alerts || 0}</div>`
+                                                        : '';
+                                                    return `
                                                     <tr class="hover:bg-slate-50">
                                                         <td class="px-4 py-3 text-slate-400 text-xs font-mono">${i + 1}</td>
                                                         <td class="px-4 py-3 font-medium text-slate-800 cursor-pointer hover:text-brand-600 transition-colors" onclick="app.components.showProfileModal('${r.id}')" title="View Profile">
                                                             <div class="flex items-center gap-3">
                                                                 ${app.utils.renderAvatar(r.student, r.photo, "w-8 h-8")}
-                                                                <span class="truncate">${r.student}</span>
+                                                                <span class="truncate">${sanitize(r.student)}</span>
                                                             </div>
                                                         </td>
                                                         <td class="px-4 py-3 text-slate-500 text-xs">
-                                                            <div>${r.grade} - ${r.section}</div>
-                                                            ${r.group ? `<div class="text-[10px] text-slate-400 font-mono bg-slate-100 inline-block px-1 rounded mt-0.5">${r.group}</div>` : ''}
+                                                            <div>${sanitize(r.grade)} - ${sanitize(r.section)}</div>
+                                                            ${r.group ? `<div class="text-[10px] text-slate-400 font-mono bg-slate-100 inline-block px-1 rounded mt-0.5">${sanitize(r.group)}</div>` : ''}
                                                         </td>
                                                         <td class="px-4 py-3 text-center">
                                                             ${r.isHighRisk ?
@@ -4009,31 +4426,32 @@
                                                                     <i class="ph-fill ph-warning-octagon"></i> HIGH RISK
                                                                 </span>` :
                                     (r.hasMon ?
-                                        (r.alertCount > 2 ?
+                                        (r.alertCount > 0 ?
                                             `<span class="inline-flex items-center gap-1 bg-amber-100 text-amber-700 px-2 py-0.5 rounded-full text-[10px] font-black border border-amber-200">
-                                                <i class="ph-fill ph-warning"></i> ACTIVITY
+                                                <i class="ph-fill ph-warning"></i> SUSPICIOUS
                                             </span>` :
                                             `<span class="inline-flex items-center gap-1 bg-green-50 text-green-600 px-2 py-0.5 rounded-full text-[10px] font-black border border-green-100">
                                                 <i class="ph-fill ph-shield-check"></i> SECURE
                                             </span>`
                                         ) :
-                                        `<span class="text-slate-300 text-[10px">—</span>`
+                                        `<span class="text-slate-300 text-[10px]">—</span>`
                                     )
                                 }
+                                                            ${monSummaryHint}
                                                         </td>
                                                         <td class="px-4 py-3 text-center">
                                                             <div class="flex flex-col items-center">
                                                                 <span class="${(r.score || 0) >= 75 ? 'text-green-700 bg-green-50' : 'text-red-700 bg-red-50'} px-2 py-0.5 rounded font-bold text-xs">${r.score !== null ? r.score + '%' : '0%'}</span>
-                                                                <span class="text-xs text-slate-500 font-bold mt-1">${r.points}</span>
+                                                                <span class="text-xs text-slate-500 font-bold mt-1">${sanitize(r.points)}</span>
                                                             </div>
                                                         </td>
                                                         <td class="px-4 py-3 text-right">
-                                                            <button onclick="app.components.showMonitoringReport('${r.id}', '${modId}')" class="bg-brand-50 text-brand-600 px-3 py-1.5 rounded-lg text-xs font-bold hover:bg-brand-100 transition-all flex items-center gap-1 ml-auto">
+                                                            <button onclick="app.components.showMonitoringReport('${r.id}', '${modId}', 'scores')" class="bg-brand-50 text-brand-600 px-3 py-1.5 rounded-lg text-xs font-bold hover:bg-brand-100 transition-all flex items-center gap-1 ml-auto">
                                                                 <i class="ph-bold ph-eye"></i> Monitor
                                                             </button>
                                                         </td>
                                                     </tr>
-                                                `).join('')}
+                                                `; }).join('')}
                                             </tbody>
                                         </table>`
                         }
@@ -4649,23 +5067,50 @@
                 },
 
                 // TEACHER: SHOW MONITORING REPORT
-                showMonitoringReport(userId, modId) {
+                showMonitoringReport(userId, modId, backTarget = 'scores', activeFilter = 'all', autoRefresh = false) {
+                    if (window._auditRefreshTimer) {
+                        clearInterval(window._auditRefreshTimer);
+                        window._auditRefreshTimer = null;
+                    }
+                    if (window._classActivityTimer) {
+                        clearInterval(window._classActivityTimer);
+                        window._classActivityTimer = null;
+                    }
+
+                    const mod = (app.state.data.modules || []).find(m => String(m.id).trim() === String(modId).trim());
+                    const backAction = backTarget === 'activity'
+                        ? `app.components.showModuleClassActivity('${modId}')`
+                        : (backTarget === 'online'
+                            ? `document.getElementById('modal-overlay').classList.add('hidden')`
+                            : `app.components.showModuleScores('${modId}')`);
+
                     const modal = document.getElementById('modal-overlay');
                     modal.innerHTML = `
                             <div class="bg-white dark:bg-slate-900 w-full max-w-3xl rounded-2xl shadow-2xl flex flex-col max-h-[90vh] animate-[scaleIn_0.3s_ease] border dark:border-slate-800">
-                                <div class="p-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between shrink-0">
-                                    <div class="flex items-center gap-3">
-                                        <button onclick="app.components.showModuleScores('${modId}')" class="p-2 -ml-2 rounded-full hover:bg-slate-100 text-slate-500">
-                                            <i class="ph-bold ph-arrow-left"></i>
+                                <div class="p-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between shrink-0 gap-2">
+                                    <div class="flex items-center gap-3 min-w-0">
+                                        <button onclick="${backAction}" class="p-2 -ml-2 rounded-full hover:bg-slate-100 text-slate-500 shrink-0" title="${backTarget === 'online' ? 'Close' : 'Back'}">
+                                            <i class="ph-bold ${backTarget === 'online' ? 'ph-x' : 'ph-arrow-left'}"></i>
                                         </button>
-                                        <div>
-                                            <h3 class="font-bold text-slate-800 text-lg">Monitoring Audit</h3>
-                                            <p id="monitor-student-name" class="text-xs text-slate-500">Loading details...</p>
+                                        <div class="min-w-0">
+                                            <div class="flex items-center gap-2">
+                                                <h3 class="font-bold text-slate-800 text-lg truncate">Monitoring Audit</h3>
+                                                <span id="monitor-live-badge" class="hidden px-2 py-0.5 rounded-full bg-green-100 text-green-700 text-[9px] font-black uppercase tracking-wider animate-pulse">● LIVE</span>
+                                            </div>
+                                            <p id="monitor-student-name" class="text-xs text-slate-500 truncate">Loading details...</p>
                                         </div>
                                     </div>
-                                    <button onclick="document.getElementById('modal-overlay').classList.add('hidden')" class="p-2 hover:bg-slate-100 rounded-full text-slate-500">
-                                        <i class="ph-bold ph-x"></i>
-                                    </button>
+                                    <div class="flex items-center gap-1.5 shrink-0">
+                                        <button id="monitor-auto-btn" class="px-2.5 py-1.5 rounded-lg text-[10px] font-bold border transition-all ${autoRefresh ? 'bg-green-50 text-green-700 border-green-200' : 'bg-slate-50 text-slate-500 border-slate-200 hover:bg-slate-100'}" title="Toggle 10s Live Auto-Refresh">
+                                            <i class="ph-bold ph-broadcast mr-1"></i>${autoRefresh ? 'Live 10s ON' : 'Auto-Refresh'}
+                                        </button>
+                                        <button id="monitor-refresh-btn" class="p-2 hover:bg-slate-100 rounded-full text-slate-500" title="Refresh Logs Now">
+                                            <i class="ph-bold ph-arrows-clockwise"></i>
+                                        </button>
+                                        <button onclick="document.getElementById('modal-overlay').classList.add('hidden')" class="p-2 hover:bg-slate-100 rounded-full text-slate-500">
+                                            <i class="ph-bold ph-x"></i>
+                                        </button>
+                                    </div>
                                 </div>
 
                                 <div class="flex-1 overflow-y-auto p-4 bg-slate-50" id="monitoring-content">
@@ -4678,156 +5123,335 @@
                         `;
                     modal.classList.remove('hidden');
 
-                    BackEndService.call('getMonitoringDetails', [userId, modId])
-                        .then(res => {
-                            if (res && res.success) {
-                                document.getElementById('monitor-student-name').textContent = `${res.studentName} • ${modId}`;
-                                let logs = [];
-                                try {
-                                    const parsed = JSON.parse(res.monitoringData || '[]');
-                                    // Handle legacy array vs wrapped object
-                                    logs = Array.isArray(parsed) ? parsed : (parsed.events || []);
-                                } catch (e) {
-                                    console.error("JSON Parse Error in Monitoring Data:", e);
-                                    logs = [];
+                    let currentFilter = activeFilter || 'all';
+                    let isAutoOn = !!autoRefresh;
+                    let cachedRes = null;
+
+                    const extractLegacyImgSrc = (detStr) => {
+                        if (!detStr || typeof detStr !== 'string') return null;
+                        const m = detStr.match(/src=["'](data:image\/[^"']+|https?:\/\/[^"']+)["']/i);
+                        return m ? m[1] : null;
+                    };
+
+                    const stripLegacyImgHtml = (detStr) => {
+                        if (!detStr || typeof detStr !== 'string') return '';
+                        return detStr.replace(/<br\s*\/?>/gi, ' ').replace(/<img[^>]*>/gi, '').trim();
+                    };
+
+                    const renderAuditBody = (res) => {
+                        const content = document.getElementById('monitoring-content');
+                        if (!content) return;
+
+                        if (!res || !res.success) {
+                            content.innerHTML = `
+                                <div class="text-center py-20 text-red-500">
+                                    <i class="ph-bold ph-warning-octagon text-4xl mb-2"></i>
+                                    <p>${sanitize((res && res.error) || 'Monitoring data not found.')}</p>
+                                </div>`;
+                            return;
+                        }
+
+                        const modLabel = mod ? mod.title : modId;
+                        const nameEl = document.getElementById('monitor-student-name');
+                        if (nameEl) nameEl.textContent = `${res.studentName || 'Student'} • ${modLabel}`;
+
+                        const liveBadge = document.getElementById('monitor-live-badge');
+                        if (liveBadge) liveBadge.classList.toggle('hidden', !res.isOnline);
+
+                        let logs = [];
+                        let backendQuizProg = null;
+                        try {
+                            const parsed = JSON.parse(res.monitoringData || '[]');
+                            if (Array.isArray(parsed)) {
+                                logs = parsed;
+                            } else if (parsed && typeof parsed === 'object') {
+                                logs = Array.isArray(parsed.events) ? parsed.events : [];
+                                backendQuizProg = parsed.quizProgress || null;
+                            }
+                        } catch (e) {
+                            console.error("JSON Parse Error in Monitoring Data:", e);
+                            logs = [];
+                        }
+
+                        if (logs.length === 0) {
+                            content.innerHTML = `
+                                <div class="text-center py-16 bg-white rounded-2xl border border-slate-200 p-6">
+                                    <i class="ph-bold ph-clock-countdown text-4xl text-slate-300 mb-3"></i>
+                                    <p class="text-slate-600 font-bold text-sm">No monitoring logs recorded yet.</p>
+                                    <p class="text-slate-400 text-xs mt-1">${res.isOnline ? 'Student is online — waiting for first 30s interval sync.' : 'No session events were synced for this attempt.'}</p>
+                                </div>`;
+                            return;
+                        }
+
+                        const stats = logs.reduce((acc, log) => {
+                            if (!log) return acc;
+                            const msg = String(log.msg || '');
+                            const det = String(log.det || '');
+                            const isLegacyClip = log.type === 'Alert' && (msg.includes('Copy') || msg.includes('Paste') || msg.includes('Cut'));
+                            if (log.type === 'Alert') acc.alerts++;
+                            if (log.type === 'Clipboard' || isLegacyClip) acc.clipboard++;
+                            if (log.type === 'State') {
+                                if (msg === 'Tab Hidden' || msg === 'Window Blurred') acc.tabSwitches++;
+                                if (typeof log.awaySec === 'number' && !isNaN(log.awaySec)) {
+                                    acc.totalDuration += Math.max(0, Math.round(log.awaySec));
+                                } else {
+                                    const match = det.match(/after (\d+)s/);
+                                    if (match) acc.totalDuration += parseInt(match[1], 10);
                                 }
-                                const content = document.getElementById('monitoring-content');
+                            }
+                            if (log.type === 'Snapshot') acc.snapshots++;
+                            return acc;
+                        }, { alerts: 0, tabSwitches: 0, clipboard: 0, snapshots: 0, totalDuration: 0 });
 
-                                if (logs.length === 0) {
-                                    content.innerHTML = `<div class="text-center py-20 text-slate-400 italic">No monitoring logs recorded for this session.</div>`;
-                                    return;
-                                }
+                        let riskLevel = 'Safe';
+                        let riskColor = 'text-green-600 bg-green-50 border-green-100';
+                        let riskIcon = 'ph-check-circle';
 
-                                // Analytics Summary calculation
-                                const stats = logs.reduce((acc, log) => {
-                                    if (log.type === 'Alert') acc.alerts++;
-                                    if (log.type === 'State') {
-                                        if (log.msg === 'Tab Hidden') acc.tabSwitches++;
-                                        // Parse duration from detail "Student returned after Xs"
-                                        const match = log.det.match(/after (\d+)s/);
-                                        if (match) acc.totalDuration += parseInt(match[1]);
-                                    }
-                                    if (log.type === 'Clipboard') acc.clipboard++;
-                                    if (log.type === 'Snapshot') acc.snapshots++;
-                                    return acc;
-                                }, { alerts: 0, tabSwitches: 0, clipboard: 0, snapshots: 0, totalDuration: 0 });
+                        if (stats.alerts >= 1 || stats.tabSwitches >= 3 || stats.clipboard >= 2 || stats.totalDuration > 60) {
+                            riskLevel = 'High Risk';
+                            riskColor = 'text-red-600 bg-red-50 border-red-200';
+                            riskIcon = 'ph-warning-octagon';
+                        } else if (stats.tabSwitches >= 1 || stats.clipboard >= 1 || stats.totalDuration >= 15) {
+                            riskLevel = 'Suspicious';
+                            riskColor = 'text-amber-600 bg-amber-50 border-amber-200';
+                            riskIcon = 'ph-warning';
+                        }
 
-                                let riskLevel = 'Safe';
-                                let riskColor = 'text-green-600 bg-green-50';
-                                let riskIcon = 'ph-check-circle';
+                        const snapshotLogs = logs.filter(l => l && (l.type === 'Snapshot' || l.img || extractLegacyImgSrc(l.det)));
+                        const filteredLogs = logs.filter(l => {
+                            if (!l) return false;
+                            if (currentFilter === 'all') return true;
+                            if (currentFilter === 'risk') {
+                                return l.type === 'Alert' || l.type === 'Clipboard' || l.crit === true || (l.msg && l.msg.includes('CRITICAL'));
+                            }
+                            if (currentFilter === 'state') return l.type === 'State';
+                            if (currentFilter === 'snapshot') return l.type === 'Snapshot' || !!l.img;
+                            if (currentFilter === 'activity') return l.type === 'Activity' || l.type === 'Keystroke' || l.type === 'System';
+                            return true;
+                        });
 
-                                if (stats.alerts >= 1 || stats.tabSwitches >= 3 || stats.clipboard >= 2 || stats.totalDuration > 60) {
-                                    riskLevel = 'High Risk';
-                                    riskColor = 'text-red-600 bg-red-50 border-red-100';
-                                    riskIcon = 'ph-warning-octagon';
-                                } else if (stats.tabSwitches >= 1 || stats.clipboard >= 1) {
-                                    riskLevel = 'Suspicious';
-                                    riskColor = 'text-amber-600 bg-amber-50 border-amber-100';
-                                    riskIcon = 'ph-warning';
-                                }
+                        const qpHtml = backendQuizProg && backendQuizProg.totalQ
+                            ? `<span class="px-2.5 py-1 rounded-full bg-brand-50 text-brand-700 border border-brand-100 text-[10px] font-black uppercase tracking-wider">Q ${backendQuizProg.currentQ}/${backendQuizProg.totalQ} • Answered ${backendQuizProg.answered}/${backendQuizProg.totalQ}</span>`
+                            : '';
 
-                                content.innerHTML = `
-                                        <!-- Cheat Risk Assessment -->
-                                        <div class="mb-6 bg-white rounded-2xl border ${riskColor.split(' ')[2] || 'border-slate-200'} p-4 flex items-center justify-between shadow-soft">
-                                            <div class="flex items-center gap-3">
-                                                <div class="w-12 h-12 rounded-xl ${riskColor.split(' ').slice(0, 2).join(' ')} flex items-center justify-center text-2xl">
-                                                    <i class="ph-bold ${riskIcon}"></i>
-                                                </div>
-                                                <div>
-                                                    <div class="text-[10px] font-black uppercase tracking-widest text-slate-400">Risk Assessment</div>
-                                                    <div class="text-xl font-black ${riskColor.split(' ')[0]}">${riskLevel}</div>
-                                                </div>
-                                            </div>
-                                            <div class="text-right">
-                                                <div class="text-[10px] font-black uppercase tracking-widest text-slate-400">Time Away</div>
-                                                <div class="text-xl font-black text-slate-800">${stats.totalDuration}s</div>
+                        content.innerHTML = `
+                                <!-- Cheat Risk Assessment -->
+                                <div class="mb-4 bg-white rounded-2xl border ${riskColor.split(' ')[2] || 'border-slate-200'} p-4 flex flex-wrap items-center justify-between gap-3 shadow-soft">
+                                    <div class="flex items-center gap-3">
+                                        <div class="w-12 h-12 rounded-xl ${riskColor.split(' ').slice(0, 2).join(' ')} flex items-center justify-center text-2xl">
+                                            <i class="ph-bold ${riskIcon}"></i>
+                                        </div>
+                                        <div>
+                                            <div class="text-[10px] font-black uppercase tracking-widest text-slate-400">Risk Assessment</div>
+                                            <div class="flex items-center gap-2 flex-wrap">
+                                                <span class="text-xl font-black ${riskColor.split(' ')[0]}">${riskLevel}</span>
+                                                ${qpHtml}
                                             </div>
                                         </div>
+                                    </div>
+                                    <div class="text-right">
+                                        <div class="text-[10px] font-black uppercase tracking-widest text-slate-400">Time Away</div>
+                                        <div class="text-xl font-black text-slate-800">${stats.totalDuration}s</div>
+                                    </div>
+                                </div>
 
-                                        <!-- Behavior Analytics Summary -->
-                                        <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-6">
-                                            <div class="bg-white p-3 rounded-2xl border border-slate-200 shadow-soft flex flex-col items-center justify-center text-center">
-                                                <div class="w-8 h-8 rounded-full bg-red-50 text-red-500 flex items-center justify-center mb-1">
-                                                    <i class="ph-bold ph-warning"></i>
-                                                </div>
-                                                <span class="text-xl font-black text-slate-800">${stats.alerts}</span>
-                                                <span class="text-[9px] font-bold text-slate-400 uppercase">Alerts</span>
-                                            </div>
-                                            <div class="bg-white p-3 rounded-2xl border border-slate-200 shadow-soft flex flex-col items-center justify-center text-center">
-                                                <div class="w-8 h-8 rounded-full bg-amber-50 text-amber-500 flex items-center justify-center mb-1">
-                                                    <i class="ph-bold ph-monitor"></i>
-                                                </div>
-                                                <span class="text-xl font-black text-slate-800">${stats.tabSwitches}</span>
-                                                <span class="text-[9px] font-bold text-slate-400 uppercase">Tab Switch</span>
-                                            </div>
-                                            <div class="bg-white p-3 rounded-2xl border border-slate-200 shadow-soft flex flex-col items-center justify-center text-center">
-                                                <div class="w-8 h-8 rounded-full bg-blue-50 text-blue-500 flex items-center justify-center mb-1">
-                                                    <i class="ph-bold ph-copy"></i>
-                                                </div>
-                                                <span class="text-xl font-black text-slate-800">${stats.clipboard}</span>
-                                                <span class="text-[9px] font-bold text-slate-400 uppercase">Clipboard</span>
-                                            </div>
-                                            <div class="bg-white p-3 rounded-2xl border border-slate-200 shadow-soft flex flex-col items-center justify-center text-center">
-                                                <div class="w-8 h-8 rounded-full bg-purple-50 text-purple-500 flex items-center justify-center mb-1">
-                                                    <i class="ph-bold ph-camera"></i>
-                                                </div>
-                                                <span class="text-xl font-black text-slate-800">${stats.snapshots}</span>
-                                                <span class="text-[9px] font-bold text-slate-400 uppercase">Total Log</span>
-                                            </div>
+                                <!-- Behavior Analytics Summary -->
+                                <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-4">
+                                    <div class="bg-white p-3 rounded-2xl border border-slate-200 shadow-soft flex flex-col items-center justify-center text-center">
+                                        <div class="w-8 h-8 rounded-full bg-red-50 text-red-500 flex items-center justify-center mb-1">
+                                            <i class="ph-bold ph-warning"></i>
                                         </div>
+                                        <span class="text-xl font-black text-slate-800">${stats.alerts}</span>
+                                        <span class="text-[9px] font-bold text-slate-400 uppercase">Alerts</span>
+                                    </div>
+                                    <div class="bg-white p-3 rounded-2xl border border-slate-200 shadow-soft flex flex-col items-center justify-center text-center">
+                                        <div class="w-8 h-8 rounded-full bg-amber-50 text-amber-500 flex items-center justify-center mb-1">
+                                            <i class="ph-bold ph-monitor"></i>
+                                        </div>
+                                        <span class="text-xl font-black text-slate-800">${stats.tabSwitches}</span>
+                                        <span class="text-[9px] font-bold text-slate-400 uppercase">Tab Switch</span>
+                                    </div>
+                                    <div class="bg-white p-3 rounded-2xl border border-slate-200 shadow-soft flex flex-col items-center justify-center text-center">
+                                        <div class="w-8 h-8 rounded-full bg-blue-50 text-blue-500 flex items-center justify-center mb-1">
+                                            <i class="ph-bold ph-copy"></i>
+                                        </div>
+                                        <span class="text-xl font-black text-slate-800">${stats.clipboard}</span>
+                                        <span class="text-[9px] font-bold text-slate-400 uppercase">Clipboard</span>
+                                    </div>
+                                    <div class="bg-white p-3 rounded-2xl border border-slate-200 shadow-soft flex flex-col items-center justify-center text-center">
+                                        <div class="w-8 h-8 rounded-full bg-purple-50 text-purple-500 flex items-center justify-center mb-1">
+                                            <i class="ph-bold ph-camera"></i>
+                                        </div>
+                                        <span class="text-xl font-black text-slate-800">${stats.snapshots}</span>
+                                        <span class="text-[9px] font-bold text-slate-400 uppercase">Snapshots</span>
+                                    </div>
+                                </div>
 
-                                        <div class="space-y-3">
-                                            ${logs.map(log => {
-                                                const isCrit = log.crit === true || (log.msg && log.msg.includes('CRITICAL'));
-                                                let typeColor = 'bg-slate-100 text-slate-600';
-                                                let icon = 'ph-info';
-                                                if (log.type === 'Alert') { 
-                                                    typeColor = isCrit ? 'bg-red-100 text-red-700' : 'bg-red-50 text-red-600'; 
-                                                    icon = 'ph-warning-octagon'; 
-                                                }
-                                                if (log.type === 'Clipboard') { typeColor = 'bg-blue-100 text-blue-700'; icon = 'ph-copy'; }
-                                                if (log.type === 'Snapshot') { typeColor = 'bg-purple-100 text-purple-700'; icon = 'ph-camera'; }
-                                                if (log.type === 'State') { typeColor = 'bg-amber-100 text-amber-700'; icon = 'ph-eye'; }
-
+                                ${snapshotLogs.length > 0 ? `
+                                    <!-- Chronological Snapshot Filmstrip -->
+                                    <div class="mb-4 bg-white rounded-2xl border border-slate-200 p-3 shadow-soft">
+                                        <div class="flex items-center justify-between mb-2">
+                                            <span class="text-[10px] font-black uppercase tracking-widest text-slate-400 flex items-center gap-1.5">
+                                                <i class="ph-bold ph-film-strip text-purple-500"></i> Optical Timeline (${snapshotLogs.length})
+                                            </span>
+                                            <span class="text-[10px] text-slate-400">Click image to enlarge</span>
+                                        </div>
+                                        <div class="flex gap-2 overflow-x-auto pb-1">
+                                            ${snapshotLogs.map((s) => {
+                                                const src = s.img || extractLegacyImgSrc(s.det);
+                                                if (!src) return '';
                                                 return `
-                                                    <div class="p-4 rounded-2xl border transition-all ${isCrit ? 'bg-red-50/50 border-red-200 shadow-[0_0_15px_rgba(239,68,68,0.1)]' : 'bg-white border-slate-100 shadow-sm'}">
-                                                        <div class="flex items-center justify-between mb-2">
-                                                            <div class="flex items-center gap-2">
-                                                                <div class="px-2 py-0.5 rounded-full ${typeColor} text-[10px] font-black uppercase tracking-widest flex items-center gap-1">
-                                                                    <i class="ph-fill ${icon}"></i> ${log.type}
-                                                                </div>
-                                                                ${isCrit ? '<span class="text-[9px] font-black text-red-700 bg-red-200 px-1.5 rounded animate-pulse">! CRITICAL</span>' : ''}
-                                                            </div>
-                                                            <span class="text-[10px] font-mono text-slate-400 font-bold">${log.t}</span>
+                                                    <div class="shrink-0 w-28 bg-slate-50 rounded-xl border border-slate-200 overflow-hidden cursor-pointer hover:border-brand-500 transition-all group" onclick="app.handlers.openPhotoViewer('${src.replace(/'/g, "\\'")}')">
+                                                        <img src="${src}" class="w-full h-20 object-cover group-hover:scale-105 transition-transform" alt="Snapshot">
+                                                        <div class="p-1.5 text-[9px] leading-tight">
+                                                            <div class="font-bold text-slate-700 truncate">${sanitize(s.msg)}</div>
+                                                            <div class="font-mono text-slate-400">${sanitize(s.t)}</div>
                                                         </div>
-                                                        <div class="text-sm font-bold ${isCrit ? 'text-red-800' : 'text-slate-800'} mb-1">${log.msg}</div>
-                                                        ${log.det ? `<div class="text-[11px] leading-relaxed ${isCrit ? 'text-red-700 bg-white/70 p-2 rounded-lg border border-red-100' : 'text-slate-500'} italic">${log.det}</div>` : ''}
                                                     </div>
                                                 `;
                                             }).join('')}
                                         </div>
-                                    `;
-                            } else {
-                                document.getElementById('monitoring-content').innerHTML = `
+                                    </div>
+                                ` : ''}
+
+                                <!-- Event Filter Tabs -->
+                                <div class="flex flex-wrap items-center gap-1.5 mb-3">
+                                    ${[
+                                        { id: 'all', label: `All (${logs.length})` },
+                                        { id: 'risk', label: `Alerts & Clipboard (${logs.filter(l => l && (l.type === 'Alert' || l.type === 'Clipboard' || l.crit)).length})` },
+                                        { id: 'state', label: `Tab/Focus (${logs.filter(l => l && l.type === 'State').length})` },
+                                        { id: 'snapshot', label: `Snapshots (${snapshotLogs.length})` },
+                                        { id: 'activity', label: `Interval/Keys` }
+                                    ].map(f => `
+                                        <button data-audit-filter="${f.id}" class="audit-filter-btn px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all ${currentFilter === f.id ? 'bg-slate-900 text-white shadow-sm' : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'}">
+                                            ${f.label}
+                                        </button>
+                                    `).join('')}
+                                </div>
+
+                                <div class="space-y-3">
+                                    ${filteredLogs.length === 0 ? `<div class="text-center py-8 bg-white rounded-2xl border border-slate-200 text-xs text-slate-400 italic">No events matching this filter.</div>` : filteredLogs.map(log => {
+                                        const isCrit = log.crit === true || (log.msg && log.msg.includes('CRITICAL'));
+                                        let typeColor = 'bg-slate-100 text-slate-600';
+                                        let icon = 'ph-info';
+                                        if (log.type === 'Alert') {
+                                            typeColor = isCrit ? 'bg-red-100 text-red-700' : 'bg-red-50 text-red-600';
+                                            icon = 'ph-warning-octagon';
+                                        }
+                                        if (log.type === 'Clipboard') { typeColor = 'bg-blue-100 text-blue-700'; icon = 'ph-copy'; }
+                                        if (log.type === 'Snapshot') { typeColor = 'bg-purple-100 text-purple-700'; icon = 'ph-camera'; }
+                                        if (log.type === 'State') { typeColor = 'bg-amber-100 text-amber-700'; icon = 'ph-eye'; }
+                                        if (log.type === 'Activity') { typeColor = 'bg-teal-100 text-teal-700'; icon = 'ph-pulse'; }
+                                        if (log.type === 'Keystroke') { typeColor = 'bg-indigo-100 text-indigo-700'; icon = 'ph-keyboard'; }
+
+                                        const imgSrc = log.img || extractLegacyImgSrc(log.det);
+                                        const detText = stripLegacyImgHtml(log.det);
+
+                                        return `
+                                            <div class="p-4 rounded-2xl border transition-all ${isCrit ? 'bg-red-50/50 border-red-200 shadow-[0_0_15px_rgba(239,68,68,0.1)]' : 'bg-white border-slate-100 shadow-sm'}">
+                                                <div class="flex items-center justify-between mb-2">
+                                                    <div class="flex items-center gap-2 flex-wrap">
+                                                        <div class="px-2 py-0.5 rounded-full ${typeColor} text-[10px] font-black uppercase tracking-widest flex items-center gap-1">
+                                                            <i class="ph-fill ${icon}"></i> ${sanitize(log.type)}
+                                                        </div>
+                                                        ${log.attempt ? `<span class="text-[9px] font-bold text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded">Attempt #${sanitize(log.attempt)}</span>` : ''}
+                                                        ${isCrit ? '<span class="text-[9px] font-black text-red-700 bg-red-200 px-1.5 rounded animate-pulse">! CRITICAL</span>' : ''}
+                                                    </div>
+                                                    <span class="text-[10px] font-mono text-slate-400 font-bold">${sanitize(log.t)}</span>
+                                                </div>
+                                                <div class="text-sm font-bold ${isCrit ? 'text-red-800' : 'text-slate-800'} mb-1">${sanitize(log.msg)}</div>
+                                                ${detText ? `<div class="text-[11px] leading-relaxed break-words ${isCrit ? 'text-red-700 bg-white/70 p-2 rounded-lg border border-red-100 font-mono' : 'text-slate-500'}">${sanitize(detText)}</div>` : ''}
+                                                ${imgSrc ? `<img src="${imgSrc}" onclick="app.handlers.openPhotoViewer('${imgSrc.replace(/'/g, "\\'")}')" class="mt-2 rounded-lg border border-slate-200 w-full max-w-[200px] cursor-pointer hover:opacity-90 transition-opacity" title="Click to enlarge">` : ''}
+                                            </div>
+                                        `;
+                                    }).join('')}
+                                </div>
+                            `;
+
+                        content.querySelectorAll('.audit-filter-btn').forEach(btn => {
+                            btn.onclick = () => {
+                                currentFilter = btn.dataset.auditFilter;
+                                renderAuditBody(cachedRes);
+                            };
+                        });
+                    };
+
+                    const fetchAuditData = () => {
+                        return BackEndService.call('getMonitoringDetails', [userId, modId])
+                            .then(res => {
+                                cachedRes = res;
+                                renderAuditBody(res);
+                            })
+                            .catch(err => {
+                                const content = document.getElementById('monitoring-content');
+                                if (content) {
+                                    content.innerHTML = `
                                         <div class="text-center py-20 text-red-500">
                                             <i class="ph-bold ph-warning-octagon text-4xl mb-2"></i>
-                                            <p>${(res && res.error) || 'Monitoring data not found.'}</p>
-                                        </div>
-                                    `;
+                                            <p>Connection Error: ${sanitize(err.message || err)}</p>
+                                        </div>`;
+                                }
+                            });
+                    };
+
+                    const startAutoTimer = () => {
+                        if (window._auditRefreshTimer) clearInterval(window._auditRefreshTimer);
+                        window._auditRefreshTimer = setInterval(() => {
+                            const overlay = document.getElementById('modal-overlay');
+                            if (!overlay || overlay.classList.contains('hidden') || !document.getElementById('monitoring-content')) {
+                                clearInterval(window._auditRefreshTimer);
+                                window._auditRefreshTimer = null;
+                                return;
                             }
-                        })
-                        .catch(err => {
-                            document.getElementById('monitoring-content').innerHTML = `
-                                    <div class="text-center py-20 text-red-500">
-                                        <i class="ph-bold ph-warning-octagon text-4xl mb-2"></i>
-                                        <p>Connection Error: ${err.message || err}</p>
-                                    </div>
-                                `;
-                        });
+                            fetchAuditData();
+                        }, 10000);
+                    };
+
+                    const refreshBtn = document.getElementById('monitor-refresh-btn');
+                    if (refreshBtn) {
+                        refreshBtn.onclick = () => {
+                            const icon = refreshBtn.querySelector('i');
+                            if (icon) icon.classList.add('animate-spin');
+                            fetchAuditData().finally(() => {
+                                if (icon) icon.classList.remove('animate-spin');
+                            });
+                        };
+                    }
+
+                    const autoBtn = document.getElementById('monitor-auto-btn');
+                    if (autoBtn) {
+                        autoBtn.onclick = () => {
+                            isAutoOn = !isAutoOn;
+                            if (isAutoOn) {
+                                autoBtn.className = 'px-2.5 py-1.5 rounded-lg text-[10px] font-bold border transition-all bg-green-50 text-green-700 border-green-200';
+                                autoBtn.innerHTML = '<i class="ph-bold ph-broadcast mr-1"></i>Live 10s ON';
+                                startAutoTimer();
+                            } else {
+                                autoBtn.className = 'px-2.5 py-1.5 rounded-lg text-[10px] font-bold border transition-all bg-slate-50 text-slate-500 border-slate-200 hover:bg-slate-100';
+                                autoBtn.innerHTML = '<i class="ph-bold ph-broadcast mr-1"></i>Auto-Refresh';
+                                if (window._auditRefreshTimer) {
+                                    clearInterval(window._auditRefreshTimer);
+                                    window._auditRefreshTimer = null;
+                                }
+                            }
+                        };
+                    }
+
+                    if (isAutoOn) startAutoTimer();
+                    fetchAuditData();
                 },
 
                 // TEACHER: SHOW MODULE CLASS ACTIVITY
                 showModuleClassActivity(modId) {
+                    if (window._auditRefreshTimer) {
+                        clearInterval(window._auditRefreshTimer);
+                        window._auditRefreshTimer = null;
+                    }
+                    if (window._classActivityTimer) {
+                        clearInterval(window._classActivityTimer);
+                        window._classActivityTimer = null;
+                    }
+
                     const m = app.state.data.modules.find(mod => mod.id === modId);
                     const modal = document.getElementById('modal-overlay');
                     modal.innerHTML = `
@@ -4838,13 +5462,21 @@
                                         <i class="ph-bold ph-presentation-chart text-xl"></i>
                                     </div>
                                     <div>
-                                        <h3 class="font-bold text-slate-800 text-lg">Class Activity</h3>
-                                        <p class="text-xs text-slate-500">Tracking ${m ? m.title : modId}</p>
+                                        <div class="flex items-center gap-2">
+                                            <h3 class="font-bold text-slate-800 text-lg">Class Activity</h3>
+                                            <span class="px-2 py-0.5 rounded-full bg-green-50 text-green-600 text-[9px] font-black uppercase tracking-wider">Live 15s</span>
+                                        </div>
+                                        <p class="text-xs text-slate-500">Tracking ${sanitize(m ? m.title : modId)}</p>
                                     </div>
                                 </div>
-                                <button onclick="document.getElementById('modal-overlay').classList.add('hidden')" class="p-2 hover:bg-slate-100 rounded-full text-slate-500">
-                                    <i class="ph-bold ph-x"></i>
-                                </button>
+                                <div class="flex items-center gap-1">
+                                    <button id="activity-refresh-btn" class="p-2 hover:bg-slate-100 rounded-full text-slate-500" title="Refresh Live Activity">
+                                        <i class="ph-bold ph-arrows-clockwise"></i>
+                                    </button>
+                                    <button onclick="document.getElementById('modal-overlay').classList.add('hidden')" class="p-2 hover:bg-slate-100 rounded-full text-slate-500">
+                                        <i class="ph-bold ph-x"></i>
+                                    </button>
+                                </div>
                             </div>
                             <div class="flex-1 overflow-y-auto p-6 bg-slate-50" id="module-activity-content">
                                 <div class="flex flex-col items-center justify-center py-20 text-slate-400">
@@ -4856,145 +5488,192 @@
                     `;
                     modal.classList.remove('hidden');
 
-                    // Fetch fresh online status before rendering
-                    DataService.getOnlineStudents((res) => {
-                        if (res.success) {
-                            app.state.onlineStudents = res.students || [];
-                        }
-                        
-                        const allProg = app.state.data.progress || {};
-                        const students = [];
-                        const processedUserIds = new Set();
-                        const cleanModId = String(modId).trim();
-
-                        for (const rawUserId in allProg) {
-                            const uId = String(rawUserId).trim();
-                            const entry = allProg[rawUserId][cleanModId];
-                            
-                            if (entry) {
-                                const isOnlineHere = (app.state.onlineStudents || []).some(os => 
-                                    String(os.userId).trim() === uId && 
-                                    String(os.moduleId).trim() === cleanModId
-                                );
-                                students.push({ 
-                                    id: uId, 
-                                    ...entry, 
-                                    isLive: isOnlineHere 
-                                });
-                                processedUserIds.add(uId);
+                    const loadActivityTable = () => {
+                        DataService.getOnlineStudents((res) => {
+                            if (res && res.success) {
+                                app.state.onlineStudents = res.students || [];
                             }
-                        }
-                        
-                        // Also include online students who haven't started/saved progress yet
-                        (app.state.onlineStudents || []).forEach(os => {
-                            const osUid = String(os.userId).trim();
-                            if (String(os.moduleId).trim() === cleanModId && !processedUserIds.has(osUid)) {
-                                students.push({
-                                    id: osUid,
-                                    name: os.name,
-                                    grade: os.grade,
-                                    section: os.section,
-                                    score: null,
-                                    app: false,
-                                    content: false,
-                                    isLive: true,
-                                    photo: '',
-                                    hasMon: true
-                                });
+
+                            const allProg = app.state.data.progress || {};
+                            const students = [];
+                            const processedUserIds = new Set();
+                            const cleanModId = String(modId).trim();
+
+                            for (const rawUserId in allProg) {
+                                const uId = String(rawUserId).trim();
+                                const entry = allProg[rawUserId][cleanModId];
+
+                                if (entry) {
+                                    const liveOs = (app.state.onlineStudents || []).find(os =>
+                                        String(os.userId).trim() === uId &&
+                                        String(os.moduleId).trim() === cleanModId
+                                    );
+                                    students.push({
+                                        id: uId,
+                                        ...entry,
+                                        isLive: !!liveOs,
+                                        liveStep: liveOs ? (liveOs.step || '') : '',
+                                        liveStats: liveOs ? liveOs.stats : null,
+                                        liveQuizProgress: liveOs ? liveOs.quizProgress : (entry.quizProgress || null),
+                                        liveRiskLevel: liveOs ? (liveOs.riskLevel || '') : (entry.riskLevel || '')
+                                    });
+                                    processedUserIds.add(uId);
+                                }
                             }
-                        });
 
-                        // Sort by Live status, then score
-                        students.sort((a,b) => {
-                            if (a.isLive !== b.isLive) return b.isLive ? 1 : -1;
-                            return (b.score || 0) - (a.score || 0);
-                        });
+                            // Also include online students who haven't saved progress yet
+                            (app.state.onlineStudents || []).forEach(os => {
+                                const osUid = String(os.userId).trim();
+                                if (String(os.moduleId).trim() === cleanModId && !processedUserIds.has(osUid)) {
+                                    students.push({
+                                        id: osUid,
+                                        name: os.name,
+                                        grade: os.grade,
+                                        section: os.section,
+                                        score: null,
+                                        app: false,
+                                        content: false,
+                                        isLive: true,
+                                        liveStep: os.step || '',
+                                        liveStats: os.stats || null,
+                                        liveQuizProgress: os.quizProgress || null,
+                                        liveRiskLevel: os.riskLevel || 'Safe',
+                                        photo: '',
+                                        hasMon: true
+                                    });
+                                }
+                            });
 
-                        const content = document.getElementById('module-activity-content');
-                        if (!content) return;
-                        
-                        if (students.length === 0) {
-                            content.innerHTML = `<div class="text-center py-20 text-slate-400 italic">No online students are currently tracking this module.</div>`;
-                            return;
-                        }
+                            // Compute unified live risk & sort: High Risk Live -> Live -> Score Desc
+                            students.forEach(s => {
+                                const st = s.liveStats || s.monStats || { alerts: 0, tabSwitches: 0, clipboard: 0, totalTimeAway: 0 };
+                                s._st = st;
+                                s._isHighRisk = !!(s.isHighRisk || s.liveRiskLevel === 'High Risk' || st.alerts >= 1 || st.tabSwitches >= 3 || st.clipboard >= 2 || st.totalTimeAway > 60);
+                                s._isSuspicious = !s._isHighRisk && !!(s.liveRiskLevel === 'Suspicious' || st.tabSwitches >= 1 || st.clipboard >= 1 || st.totalTimeAway >= 15);
+                            });
 
-                        content.innerHTML = `
-                            <div class="overflow-hidden bg-white rounded-2xl border border-slate-200 shadow-soft">
-                                <table class="w-full text-left border-collapse">
-                                    <thead class="bg-slate-50 border-b border-slate-200">
-                                        <tr>
-                                            <th class="p-4 text-[10px] font-black uppercase tracking-widest text-slate-400">Student Name</th>
-                                            <th class="p-4 text-[10px] font-black uppercase tracking-widest text-slate-400">Progress</th>
-                                            <th class="p-4 text-[10px] font-black uppercase tracking-widest text-slate-400 text-center">Score</th>
-                                            <th class="p-4 text-[10px] font-black uppercase tracking-widest text-slate-400 text-right">Actions</th>
-                                        </tr>
-                                    </thead>
-                                    <tbody class="divide-y divide-slate-100">
-                                        ${students.map(s => {
-                                            const isHighRisk = s.isHighRisk;
-                                            
-                                            // Dynamic progress calculation based on what components exist
-                                            const hasContent = !!m.contentId;
-                                            const hasApp = !!m.appId;
-                                            const hasQuiz = m.quiz && m.quiz.length > 0;
-                                            
-                                            const contentDone = !hasContent || s.content === true || s.content === 'true';
-                                            const appDone = !hasApp || (s.app === true || s.app === 'true' || s.app === 'completed' || (s.appGrade !== null && s.appGrade !== undefined));
-                                            const quizDone = !hasQuiz || (s.score !== null && s.score !== undefined);
+                            students.sort((a, b) => {
+                                if (a.isLive !== b.isLive) return b.isLive ? 1 : -1;
+                                if (a._isHighRisk !== b._isHighRisk) return b._isHighRisk ? 1 : -1;
+                                return (b.score || 0) - (a.score || 0);
+                            });
 
-                                            const isDone = contentDone && appDone && quizDone;
-                                            const progressPercent = (function() {
-                                                let total = 0;
-                                                let done = 0;
-                                                if (hasContent) { total++; if (contentDone && s.content) done++; }
-                                                if (hasApp) { total++; if (appDone && s.app) done++; }
-                                                if (hasQuiz) { total++; if (quizDone && s.score !== null) done++; }
-                                                return total > 0 ? Math.round((done / total) * 100) : 100;
-                                            })();
-                                            
-                                            const progressLabel = isDone ? 'DONE' : (hasApp && s.app ? 'APP' : (hasContent && s.content ? 'READ' : 'START'));
-                                            return `
-                                                <tr class="hover:bg-slate-50/80 transition-colors">
-                                                    <td class="p-4">
-                                                        <div class="flex items-center gap-3">
-                                                            ${app.utils.renderAvatar(s.name, s.photo, "w-8 h-8")}
-                                                            <div>
-                                                                <div class="text-sm font-bold text-slate-800 flex items-center gap-1.5">
-                                                                    ${s.name}
-                                                                    ${s.isLive ? '<span class="flex h-2 w-2 rounded-full bg-green-500 animate-pulse" title="Working currently"></span>' : ''}
-                                                                    ${isHighRisk ? '<i class="ph-fill ph-warning-octagon text-red-500 text-xs" title="High Risk Behavior"></i>' : ''}
-                                                                </div>
-                                                                <div class="text-[10px] text-slate-400 font-mono flex items-center gap-2">
-                                                                    ${s.grade} - ${s.section}
-                                                                    ${s.isLive ? '<span class="text-[9px] font-black text-green-600 uppercase tracking-tighter">● LIVE</span>' : '<span class="text-[9px] font-black text-slate-400 uppercase tracking-tighter">OFFLINE</span>'}
+                            const content = document.getElementById('module-activity-content');
+                            if (!content) return;
+
+                            if (students.length === 0) {
+                                content.innerHTML = `<div class="text-center py-20 text-slate-400 italic">No students have started or joined this module yet.</div>`;
+                                return;
+                            }
+
+                            content.innerHTML = `
+                                <div class="overflow-hidden bg-white rounded-2xl border border-slate-200 shadow-soft">
+                                    <table class="w-full text-left border-collapse">
+                                        <thead class="bg-slate-50 border-b border-slate-200">
+                                            <tr>
+                                                <th class="p-4 text-[10px] font-black uppercase tracking-widest text-slate-400">Student Name</th>
+                                                <th class="p-4 text-[10px] font-black uppercase tracking-widest text-slate-400">Progress & Live Alerts</th>
+                                                <th class="p-4 text-[10px] font-black uppercase tracking-widest text-slate-400 text-center">Score</th>
+                                                <th class="p-4 text-[10px] font-black uppercase tracking-widest text-slate-400 text-right">Actions</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody class="divide-y divide-slate-100">
+                                            ${students.map(s => {
+                                                const hasContent = !!(m && m.contentId);
+                                                const hasApp = !!(m && m.appId);
+                                                const hasQuiz = !!(m && m.quiz && m.quiz.length > 0);
+
+                                                const contentDone = !hasContent || s.content === true || s.content === 'true';
+                                                const appDone = !hasApp || (s.app === true || s.app === 'true' || s.app === 'completed' || (s.appGrade !== null && s.appGrade !== undefined));
+                                                const quizDone = !hasQuiz || (s.score !== null && s.score !== undefined);
+
+                                                const isDone = contentDone && appDone && quizDone;
+                                                const progressPercent = (function () {
+                                                    let total = 0;
+                                                    let done = 0;
+                                                    if (hasContent) { total++; if (contentDone && s.content) done++; }
+                                                    if (hasApp) { total++; if (appDone && s.app) done++; }
+                                                    if (hasQuiz) { total++; if (quizDone && s.score !== null) done++; }
+                                                    return total > 0 ? Math.round((done / total) * 100) : 100;
+                                                })();
+
+                                                const qp = s.liveQuizProgress;
+                                                const progressLabel = isDone
+                                                    ? 'DONE'
+                                                    : (s.isLive && qp && qp.totalQ
+                                                        ? `Q ${qp.currentQ}/${qp.totalQ}`
+                                                        : (s.liveStep ? s.liveStep.toUpperCase() : (hasApp && s.app ? 'APP' : (hasContent && s.content ? 'READ' : 'START'))));
+
+                                                const st = s._st;
+                                                const canAudit = !!(s.hasMon || s.isLive);
+                                                const riskBadge = s._isHighRisk
+                                                    ? '<span class="px-1.5 py-0.5 rounded bg-red-100 text-red-700 text-[9px] font-black uppercase">HIGH RISK</span>'
+                                                    : (s._isSuspicious ? '<span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 text-[9px] font-black uppercase">SUSPICIOUS</span>' : '');
+                                                const statsHint = (st.alerts || st.tabSwitches || st.clipboard)
+                                                    ? `<span class="text-[9px] font-mono text-slate-500">Alerts:${st.alerts || 0} • Tab:${st.tabSwitches || 0} • Clip:${st.clipboard || 0}</span>`
+                                                    : '';
+
+                                                return `
+                                                    <tr class="hover:bg-slate-50/80 transition-colors ${s._isHighRisk ? 'bg-red-50/40' : ''}">
+                                                        <td class="p-4">
+                                                            <div class="flex items-center gap-3">
+                                                                ${app.utils.renderAvatar(s.name, s.photo, "w-8 h-8")}
+                                                                <div>
+                                                                    <div class="text-sm font-bold text-slate-800 flex items-center gap-1.5 flex-wrap">
+                                                                        ${sanitize(s.name)}
+                                                                        ${s.isLive ? '<span class="flex h-2 w-2 rounded-full bg-green-500 animate-pulse" title="Working currently"></span>' : ''}
+                                                                        ${riskBadge}
+                                                                    </div>
+                                                                    <div class="text-[10px] text-slate-400 font-mono flex items-center gap-2">
+                                                                        ${sanitize(s.grade)} - ${sanitize(s.section)}
+                                                                        ${s.isLive ? '<span class="text-[9px] font-black text-green-600 uppercase tracking-tighter">● LIVE</span>' : '<span class="text-[9px] font-black text-slate-400 uppercase tracking-tighter">OFFLINE</span>'}
+                                                                    </div>
                                                                 </div>
                                                             </div>
-                                                        </div>
-                                                    </td>
-                                                <td class="p-4">
-                                                    <div class="flex items-center gap-2">
-                                                        <div class="h-1.5 flex-1 bg-slate-100 rounded-full overflow-hidden">
-                                                            <div class="h-full ${isDone ? 'bg-green-500' : 'bg-brand-500'}" style="width: ${progressPercent}%"></div>
-                                                        </div>
-                                                        <span class="text-[10px] font-black text-slate-600">${progressLabel}</span>
-                                                    </div>
-                                                </td>
-                                                <td class="p-4 text-center">
-                                                    <span class="text-sm font-black ${s.score >= 80 ? 'text-green-600' : (s.score === null ? 'text-slate-300' : 'text-slate-700')}">${s.score !== null ? s.score + '%' : '--'}</span>
-                                                </td>
-                                                <td class="p-4 text-right">
-                                                    <button onclick="app.components.showMonitoringReport('${s.id}', '${modId}')" class="p-2 rounded-lg bg-slate-50 text-slate-500 hover:bg-brand-50 hover:text-brand-600 transition-all ${!s.hasMon ? 'opacity-30 cursor-not-allowed' : ''}" ${!s.hasMon ? 'disabled' : ''} title="Audit Monitoring">
-                                                        <i class="ph-bold ph-eye"></i>
-                                                    </button>
-                                                </td>
-                                            </tr>
-                                        `;
-                                    }).join('')}
-                                    </tbody>
-                                </table>
-                            </div>
-                        `;
-                    });
+                                                        </td>
+                                                        <td class="p-4">
+                                                            <div class="flex items-center gap-2">
+                                                                <div class="h-1.5 flex-1 bg-slate-100 rounded-full overflow-hidden">
+                                                                    <div class="h-full ${isDone ? 'bg-green-500' : 'bg-brand-500'}" style="width: ${progressPercent}%"></div>
+                                                                </div>
+                                                                <span class="text-[10px] font-black text-slate-600">${sanitize(progressLabel)}</span>
+                                                            </div>
+                                                            ${statsHint ? `<div class="mt-1">${statsHint}</div>` : ''}
+                                                        </td>
+                                                        <td class="p-4 text-center">
+                                                            <span class="text-sm font-black ${s.score >= 80 ? 'text-green-600' : (s.score === null ? 'text-slate-300' : 'text-slate-700')}">${s.score !== null ? s.score + '%' : '--'}</span>
+                                                        </td>
+                                                        <td class="p-4 text-right">
+                                                            <button onclick="app.components.showMonitoringReport('${s.id}', '${modId}', 'activity')" class="p-2 rounded-lg bg-slate-50 text-slate-500 hover:bg-brand-50 hover:text-brand-600 transition-all ${!canAudit ? 'opacity-30 cursor-not-allowed' : ''}" ${!canAudit ? 'disabled' : ''} title="Audit Monitoring">
+                                                                <i class="ph-bold ph-eye"></i>
+                                                            </button>
+                                                        </td>
+                                                    </tr>
+                                                `;
+                                            }).join('')}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            `;
+                        });
+                    };
+
+                    const actRefreshBtn = document.getElementById('activity-refresh-btn');
+                    if (actRefreshBtn) {
+                        actRefreshBtn.onclick = () => loadActivityTable();
+                    }
+
+                    window._classActivityTimer = setInterval(() => {
+                        const overlay = document.getElementById('modal-overlay');
+                        if (!overlay || overlay.classList.contains('hidden') || !document.getElementById('module-activity-content')) {
+                            clearInterval(window._classActivityTimer);
+                            window._classActivityTimer = null;
+                            return;
+                        }
+                        loadActivityTable();
+                    }, 15000);
+
+                    loadActivityTable();
                 },
 
                 // TEACHER: SHOW STUDENT PROFILE AT-A-GLANCE
@@ -5395,6 +6074,12 @@
 
                 logout() {
                     app.showToast("Goodbye! See you again soon.", "info");
+
+                    if (MonitorService && MonitorService.state.active) {
+                        MonitorService.abortIfActive();
+                    } else {
+                        CameraService.stopStream();
+                    }
 
                     // Backend logout notification
                     if (app.state.userMode === 'student' && app.state.userId) {
@@ -5890,6 +6575,13 @@
                     }
                 },
 
+                pingOnline(addedHours = 0) {
+                    if (!app.state.userId || app.state.userMode === 'teacher' || app.state.viewAsStudent) {
+                        return Promise.resolve();
+                    }
+                    return DataService.pingOnline(app.state.userId, app.state.currentActivity, app.state.loginTime, addedHours);
+                },
+
                 refreshOnlineStudents() {
                     const listEl = document.getElementById('online-students-list');
                     if (!listEl) return;
@@ -5906,27 +6598,39 @@
                                         else if (s.onlineMinutes < 60) durationText = s.onlineMinutes + 'm';
                                         else durationText = Math.floor(s.onlineMinutes / 60) + 'h ' + (s.onlineMinutes % 60) + 'm';
                                     }
-                                    const stepBadge = s.step ? `<span class="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded bg-brand-50 text-brand-600">${s.step}</span>` : '';
-                                    const moduleText = s.moduleTitle ? `<span class="text-[10px] text-slate-500 truncate block">${s.moduleTitle}</span>` : '';
+                                    const qp = s.quizProgress;
+                                    const stepLabel = (s.step === 'Quiz' && qp && qp.totalQ) ? `${s.step} • Q ${qp.currentQ}/${qp.totalQ}` : s.step;
+                                    const stepBadge = stepLabel ? `<span class="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded bg-brand-50 text-brand-600">${sanitize(stepLabel)}</span>` : '';
+                                    const moduleText = s.moduleTitle ? `<span class="text-[10px] text-slate-500 truncate block">${sanitize(s.moduleTitle)}</span>` : '';
 
                                     const st = s.stats || { alerts: 0, tabSwitches: 0, clipboard: 0, totalTimeAway: 0 };
-                                    const isHighRisk = st.alerts >= 1 || st.tabSwitches >= 3 || st.clipboard >= 2 || st.totalTimeAway > 60;
+                                    const isHighRisk = s.riskLevel === 'High Risk' || st.alerts >= 1 || st.tabSwitches >= 3 || st.clipboard >= 2 || st.totalTimeAway > 60;
+                                    const isSuspicious = !isHighRisk && (s.riskLevel === 'Suspicious' || st.tabSwitches >= 1 || st.clipboard >= 1);
 
-                                    const alertIndicator = st.alerts > 0 || isHighRisk ? `
+                                    const alertIndicator = st.alerts > 0 || isHighRisk || isSuspicious ? `
                                             <div class="relative flex items-center justify-center w-4 h-4 mr-1">
-                                                <span class="animate-ripple absolute inline-flex h-full w-full rounded-full ${isHighRisk ? 'bg-red-500' : 'bg-red-400'} opacity-75"></span>
-                                                <i class="ph-fill ${isHighRisk ? 'ph-warning-octagon' : 'ph-warning'} absolute text-[10px] ${isHighRisk ? 'text-red-700' : 'text-red-600'}"></i>
+                                                <span class="animate-ripple absolute inline-flex h-full w-full rounded-full ${isHighRisk ? 'bg-red-500' : 'bg-amber-400'} opacity-75"></span>
+                                                <i class="ph-fill ${isHighRisk ? 'ph-warning-octagon text-red-700' : 'ph-warning text-amber-600'} absolute text-[10px]"></i>
                                             </div>
                                         ` : '';
 
+                                    const liveAuditBtn = s.moduleId ? `
+                                        <button onclick="app.components.showMonitoringReport('${s.userId}', '${s.moduleId}', 'online', 'all', true)" class="px-2 py-0.5 rounded bg-brand-50 text-brand-600 hover:bg-brand-100 text-[9px] font-bold flex items-center gap-1 shrink-0" title="Open Live Audit">
+                                            <i class="ph-bold ph-eye"></i> Audit
+                                        </button>
+                                    ` : '';
+
                                     return `
-                                        <div class="py-2 px-2 border-b border-slate-50 last:border-0 hover:bg-slate-50 rounded transition-colors ${isHighRisk ? 'bg-red-50/50 border-l-2 border-l-red-500' : (st.alerts > 0 ? 'bg-red-50/20' : '')}">
-                                            <div class="flex items-center justify-between mb-0.5">
-                                                <div class="font-bold text-slate-800 text-xs flex items-center gap-1 cursor-pointer hover:text-brand-600 transition-colors" onclick="app.components.showProfileModal('${s.userId}')" title="View Profile">
+                                        <div class="py-2 px-2 border-b border-slate-50 last:border-0 hover:bg-slate-50 rounded transition-colors ${isHighRisk ? 'bg-red-50/50 border-l-2 border-l-red-500' : (isSuspicious ? 'bg-amber-50/30 border-l-2 border-l-amber-400' : '')}">
+                                            <div class="flex items-center justify-between mb-0.5 gap-2">
+                                                <div class="font-bold text-slate-800 text-xs flex items-center gap-1 cursor-pointer hover:text-brand-600 transition-colors min-w-0" onclick="app.components.showProfileModal('${s.userId}')" title="View Profile">
                                                     ${alertIndicator}
-                                                    <span class="${isHighRisk ? 'text-red-700 hover:text-red-800' : ''}">${s.name}</span>
+                                                    <span class="truncate ${isHighRisk ? 'text-red-700 hover:text-red-800' : ''}">${sanitize(s.name)}</span>
                                                 </div>
-                                                <div class="text-[10px] text-slate-400">${s.grade}-${s.section}</div>
+                                                <div class="flex items-center gap-1.5 shrink-0">
+                                                    <span class="text-[10px] text-slate-400">${sanitize(s.grade)}-${sanitize(s.section)}</span>
+                                                    ${liveAuditBtn}
+                                                </div>
                                             </div>
                                             <div class="flex items-center justify-between gap-2">
                                                 <div class="flex items-center gap-1.5 min-w-0 flex-1">
@@ -5935,7 +6639,7 @@
                                                 </div>
                                                 ${durationText ? `<span class="text-[9px] text-green-600 font-medium whitespace-nowrap flex items-center gap-0.5"><i class="ph-fill ph-clock text-[10px]"></i>${durationText}</span>` : ''}
                                             </div>
-                                            ${isHighRisk ? `<div class="text-[8px] font-black uppercase tracking-widest text-red-500 mt-1 flex items-center gap-1"><i class="ph-bold ph-warning"></i> High Risk Behavior Detected</div>` : ''}
+                                            ${isHighRisk ? `<div class="text-[8px] font-black uppercase tracking-widest text-red-500 mt-1 flex items-center gap-1"><i class="ph-bold ph-warning"></i> High Risk (A:${st.alerts || 0} T:${st.tabSwitches || 0} C:${st.clipboard || 0})</div>` : (isSuspicious ? `<div class="text-[8px] font-bold uppercase tracking-widest text-amber-600 mt-1 flex items-center gap-1"><i class="ph-bold ph-warning"></i> Suspicious Activity (T:${st.tabSwitches || 0} C:${st.clipboard || 0})</div>` : '')}
                                         </div>`;
                                 }).join('');
                                 // Update count dynamically in parent if we added one
@@ -6778,16 +7482,17 @@
                         };
 
                         // SECURE IMMEDIATE ATTEMPT INCREMENT
+                        let resolvedAttempt = 1;
                         try {
                             const res = await BackEndService.call('incrementAttempt', [app.state.userId, modId]);
-                            const newAttempts = res && res.attempts ? Number(res.attempts) : 1;
+                            resolvedAttempt = res && res.attempts ? Number(res.attempts) : 1;
 
                             // Update local state attempts
                             if (!app.state.data.progress[app.state.userId]) app.state.data.progress[app.state.userId] = {};
                             if (!app.state.data.progress[app.state.userId][modId]) {
-                                app.state.data.progress[app.state.userId][modId] = { score: null, attempts: newAttempts };
+                                app.state.data.progress[app.state.userId][modId] = { score: null, attempts: resolvedAttempt };
                             } else {
-                                app.state.data.progress[app.state.userId][modId].attempts = newAttempts;
+                                app.state.data.progress[app.state.userId][modId].attempts = resolvedAttempt;
                             }
                         } catch (err) {
                             const errMsg = err?.message || err?.error || String(err);
@@ -6799,12 +7504,12 @@
                                 if (app.state.data.progress[app.state.userId] && app.state.data.progress[app.state.userId][modId]) {
                                     currentAttempts = Number(app.state.data.progress[app.state.userId][modId].attempts || 0);
                                 }
-                                const newAttempts = currentAttempts + 1;
+                                resolvedAttempt = currentAttempts + 1;
                                 if (!app.state.data.progress[app.state.userId]) app.state.data.progress[app.state.userId] = {};
                                 if (!app.state.data.progress[app.state.userId][modId]) {
-                                    app.state.data.progress[app.state.userId][modId] = { score: null, attempts: newAttempts };
+                                    app.state.data.progress[app.state.userId][modId] = { score: null, attempts: resolvedAttempt };
                                 } else {
-                                    app.state.data.progress[app.state.userId][modId].attempts = newAttempts;
+                                    app.state.data.progress[app.state.userId][modId].attempts = resolvedAttempt;
                                 }
                             } else {
                                 app.showToast(errMsg || "Failed to start: Maximum attempts reached or passing score achieved.", "error");
@@ -6812,6 +7517,13 @@
                                 btn.innerHTML = `Start ${modType} <i class="ph-bold ph-lightning ml-2"></i>`;
                                 return;
                             }
+                        }
+                        app.state.activeAttempt = resolvedAttempt;
+
+                        // Ensure quiz answer keys are loaded if initial view came from stripped cache
+                        const currentMod = app.state.data.modules.find(m => m.id === modId);
+                        if (currentMod && currentMod.quiz && currentMod.quiz.some(q => q.a === undefined)) {
+                            await app.refreshData();
                         }
 
                         if (!app.state.studentInfo) {
@@ -7002,7 +7714,7 @@
 
                         document.getElementById('confirm-skip-yes').onclick = () => {
                             modal.classList.add('hidden');
-                            app.handlers.launchQuizInterface(modId);
+                            app.handlers.launchQuizInterface(modId, null, null, true);
                         };
 
                         document.getElementById('confirm-skip-no').onclick = () => {
@@ -7011,13 +7723,23 @@
                         };
                     };
 
-                    btnCapture.onclick = () => {
+                    btnCapture.onclick = async () => {
+                        if (video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+                            app.showToast('Camera warming up — waiting for video frame...', 'info');
+                            await MonitorService.waitForVideoReady(video, 2000);
+                        }
+                        if (video.videoWidth === 0 || video.videoHeight === 0) {
+                            app.showToast('Camera frame not ready yet. Please wait a second and try again.', 'error');
+                            return;
+                        }
+                        const targetW = 320;
+                        const targetH = Math.round((video.videoHeight / video.videoWidth) * targetW) || 240;
                         const canvas = document.createElement('canvas');
-                        canvas.width = 640;
-                        canvas.height = 480;
+                        canvas.width = targetW;
+                        canvas.height = targetH;
                         const ctx = canvas.getContext('2d');
-                        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-                        capturedPhoto = canvas.toDataURL('image/jpeg', 0.8);
+                        ctx.drawImage(video, 0, 0, targetW, targetH);
+                        capturedPhoto = canvas.toDataURL('image/jpeg', 0.55);
 
                         snapshotImg.src = capturedPhoto;
                         snapshotImg.classList.remove('hidden');
@@ -7030,7 +7752,7 @@
 
                     btnProceed.onclick = () => {
                         modal.classList.add('hidden');
-                        app.handlers.launchQuizInterface(modId, capturedPhoto, activeStream);
+                        app.handlers.launchQuizInterface(modId, capturedPhoto, activeStream, false);
                     };
                 },
 
@@ -7212,7 +7934,7 @@
                     };
                 },
 
-                launchQuizInterface(modId, baselinePhoto = null, existingStream = null) {
+                launchQuizInterface(modId, baselinePhoto = null, existingStream = null, cameraSkipped = false) {
                     const mod = app.state.data.modules.find(m => m.id === modId);
                     const modType = mod ? (mod.modType || 'Quiz') : 'Quiz';
                     const QUIZ_DURATION = 60; // Single source of truth for the timer (in seconds)
@@ -7226,9 +7948,6 @@
 
                     const modal = document.getElementById('modal-overlay');
                     modal.classList.remove('hidden');
-
-                    // Start Monitoring
-                    MonitorService.start(modId, baselinePhoto, existingStream);
 
                     // --- SHUFFLING LOGIC ---
                     const shuffleArray = (array) => {
@@ -7344,6 +8063,9 @@
                         }
 
                         const q = quizData[currentQ];
+                        const answeredCount = userAnswers.filter(ans => ans !== null).length;
+                        MonitorService.updateQuizProgress(currentQ + 1, quizData.length, answeredCount, totalTimeRemaining, false);
+
                         const qEl = document.createElement('div');
                         qEl.className = "bg-white w-full max-w-md max-h-[90vh] flex flex-col rounded-2xl p-6 shadow-2xl relative overflow-hidden animate-[scaleIn_0.3s_ease]";
 
@@ -7361,11 +8083,11 @@
                                 </div>
                                 
                                 <div class="overflow-y-auto flex-1 pr-2 [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:bg-slate-300 [&::-webkit-scrollbar-track]:bg-transparent [&::-webkit-scrollbar-thumb]:rounded-full">
-                                    <h4 class="text-lg font-bold text-slate-800 mb-6">${q.q}</h4>
+                                    <h4 class="text-lg font-bold text-slate-800 mb-6">${sanitize(q.q)}</h4>
                                     <div class="space-y-3 pb-4" id="options-container">
                                         ${q.options.map((opt, idx) => `
                                             <button class="opt-btn w-full text-left p-4 rounded-xl border ${userAnswers[currentQ] === idx ? 'border-brand-500 bg-brand-50 text-brand-700 font-bold' : 'border-slate-200'} hover:bg-slate-50 transition-all text-slate-700" data-idx="${idx}">
-                                                ${opt}
+                                                ${sanitize(opt)}
                                             </button>
                                         `).join('')}
                                     </div>
@@ -7385,6 +8107,8 @@
                             btn.onclick = function () {
                                 const idx = parseInt(this.dataset.idx);
                                 userAnswers[currentQ] = idx;
+                                const ansTotal = userAnswers.filter(ans => ans !== null).length;
+                                MonitorService.updateQuizProgress(currentQ + 1, quizData.length, ansTotal, totalTimeRemaining, true);
                                 
                                 qEl.querySelectorAll('.opt-btn').forEach(b => {
                                     b.classList.remove('border-brand-500', 'bg-brand-50', 'text-brand-700', 'font-bold');
@@ -7421,6 +8145,9 @@
                     const startGlobalTimer = () => {
                         quizGlobalTimer = setInterval(() => {
                             totalTimeRemaining--;
+                            if (MonitorService.state.active) {
+                                MonitorService.state.quizProgress.timeLeftSec = totalTimeRemaining;
+                            }
                             const display = document.getElementById('timer-display');
                             if (display) display.textContent = formatTime(totalTimeRemaining);
 
@@ -7468,11 +8195,11 @@
                                 </ul>
                                 
                                 <div class="flex gap-3">
-                                    <button onclick="document.getElementById('modal-overlay').classList.add('hidden')" class="flex-1 px-4 py-3 bg-slate-100 text-slate-600 font-bold rounded-xl hover:bg-slate-200 transition-colors">
+                                    <button onclick="if(window._quizTimer) clearInterval(window._quizTimer); MonitorService.abortIfActive(); CameraService.stopStream(); document.getElementById('modal-overlay').classList.add('hidden');" class="flex-1 px-4 py-3 bg-slate-100 text-slate-600 font-bold rounded-xl hover:bg-slate-200 transition-colors">
                                         Cancel
                                     </button>
                                     <button id="btn-start-quiz" class="flex-[2] px-4 py-3 bg-slate-900 text-white font-bold rounded-xl hover:bg-slate-800 transition-all shadow-lg hover:translate-y-[-2px] active:translate-y-0">
-                                        Start Quiz
+                                        Start ${modType}
                                     </button>
                                 </div>
                             </div>
@@ -7481,8 +8208,8 @@
                     const startBtn = document.getElementById('btn-start-quiz');
                     if (startBtn) {
                         startBtn.onclick = () => {
-                            // Start Monitoring
-                            MonitorService.start(modId, baselinePhoto, existingStream);
+                            // Start Monitoring cleanly once exam officially begins
+                            MonitorService.start(modId, baselinePhoto, existingStream, app.state.activeAttempt || 1, cameraSkipped);
                             // Start Quiz UI
                             startGlobalTimer();
                             renderQ();
